@@ -5,8 +5,6 @@ using MARS: MARSnamelist, MarsOverrides, MarsModeStructure, MarsOutputs,
     read_MARS_eigenfunction, fix_axis_regularity!, read_MARS_geometry, mars_flux_surface_RZ,
     parse_MARS_results, check_MARS_convergence, check_MARS_finished, julia_grep
 
-const μ_0 = 4pi * 1E-7
-
 
 Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor{T}
     _parent::WeakRef = WeakRef(nothing)
@@ -296,7 +294,7 @@ function _finalize(actor::ActorMars)
     cp1d = dd.core_profiles.profiles_1d[]
     ρ_mass = IMAS.total_mass_density(cp1d)             # [kg/m^3] on the core_profiles grid
     s_cp = sqrt.(cp1d.grid.psi_norm)                   # MARS radial coordinate s = sqrt(ψ_norm)
-    τA0 = R0 * sqrt(μ_0 * ρ_mass[1]) / B0              # on-axis Alfvén time [s]
+    τA0 = R0 * sqrt(IMAS.mks.μ_0 * ρ_mass[1]) / B0              # on-axis Alfvén time [s]
 
     mhd = resize!(ml.time_slice; wipe=false)
     mode = resize!(mhd.toroidal_mode, "n_tor" => out.n_tor)
@@ -306,7 +304,7 @@ function _finalize(actor::ActorMars)
     if out.mode !== nothing
         ms = out.mode
         ρ_s = IMAS.interp1d(s_cp, ρ_mass).(ms.s)
-        τA_profile = R0 .* sqrt.(μ_0 .* ρ_s) ./ B0
+        τA_profile = R0 .* sqrt.(IMAS.mks.μ_0 .* ρ_s) ./ B0
         grid_type = mars_grid_type(actor.chease_inputs, par.run_equilibrium; par.mars_coord)
         store_mode_structure!(mode, ms, τA_profile; grid_type)
 
@@ -378,7 +376,7 @@ function update_equilibrium_from_chease!(dd::IMAS.DD, par, chease_inputs; plt=no
     csm, p_raw, _, q_new = parse_NGA(nga_file)
     psi_norm_chease = csm .^ 2   # CSM assumed = s = sqrt(psi_norm)
 
-    p_new = p_raw .* chease_inputs.B0EXP^2 ./ μ_0
+    p_new = p_raw .* chease_inputs.B0EXP^2 ./ IMAS.mks.μ_0
 
     eqt1d = dd.equilibrium.time_slice[].profiles_1d
     psi_norm_dd = eqt1d.psi_norm
@@ -642,7 +640,7 @@ function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
     # current, which is precisely the setting a beta scan relies on to hold Ip.
     if par.current_scaling == :fixed_ip
         Ip = dd.equilibrium.time_slice[].global_quantities.ip
-        CURRT = abs(Ip / (R0 * B0 / μ_0))   # same normalization CHEASE.jl's own writer uses
+        CURRT = abs(Ip / (R0 * B0 / IMAS.mks.μ_0))   # same normalization CHEASE.jl's own writer uses
         setfield!(chease_namelist, :NCSCAL, 2)
         setfield!(chease_namelist, :CURRT, CURRT)
         @info "current_scaling=:fixed_ip — holding Ip=$(round(Ip/1e6; digits=4)) MA (NCSCAL=2, CURRT=$(round(CURRT; digits=6)))"
@@ -1271,11 +1269,11 @@ function write_EXPEQ_file(dd::IMAS.DD, par; plt=nothing)
     elseif par.GS_rhs == :Jtor
         NSTTP = 2
         Jtor = abs.(eqt1d.j_tor)
-        GS_RHS = Jtor / (B0 / R0 * μ_0)
+        GS_RHS = Jtor / (B0 / R0 * IMAS.mks.μ_0)
     elseif par.GS_rhs == :Jpar
         NSTTP = 3
         Jpar = abs.(eqt1d.j_parallel) # NOT right!
-        GS_RHS = Jpar / (B0 / R0 * μ_0)
+        GS_RHS = Jpar / (B0 / R0 * IMAS.mks.μ_0)
     end
 
     if par.wall_resistivity_type == :Constant
@@ -1290,8 +1288,8 @@ function write_EXPEQ_file(dd::IMAS.DD, par; plt=nothing)
 
     # Make pressure terms dimensionless for CHEASE input
     # throw in a 2pi to scale P' correctly
-    pressure_sep_norm = pressure_sep / (B0^2 / μ_0)
-    pprime_final = 2 * pi * pprime * R0^2 * μ_0 / B0
+    pressure_sep_norm = pressure_sep / (B0^2 / IMAS.mks.μ_0)
+    pprime_final = 2 * pi * pprime * R0^2 * IMAS.mks.μ_0 / B0
 
     # Remove/smooth the X-point along the boundary
     ab = sqrt((maximum(r_bound) - minimum(r_bound))^2 + (maximum(z_bound) - minimum(z_bound))^2) / 2.0
@@ -1340,6 +1338,7 @@ function write_EXPEQ_file(dd::IMAS.DD, par; plt=nothing)
         else
             error("write_EXPEQ_file: num_surfaces = $NWBPS needs a wall contour, but wall_type = $(par.wall_type) provides none")
         end
+
 
 
         r_lim, z_lim = IMAS.resample_2d_path(r_lim, z_lim; n_points=n_points, method=:linear)
