@@ -60,6 +60,19 @@ Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor
         "feeds back, a ~0.1% effect) — a same-dd scan was measured identical to a fresh-dd scan to 4 " *
         "decimals. That would change if the write-back is ever extended to dpressure_dpsi or f_df_dpsi. " *
         "Cannot be combined with chease_overrides.CFBAL."; default=1.0)
+    chease_relax::Entry{Float64} = Entry{Float64}("-",
+        "Under-relaxation of CHEASE's nonlinear Grad-Shafranov iteration (CHEASE namelist RELAX; " *
+        "0 = none). CHEASE's built-in 0.2 is too little for strong, narrow pedestals: the iteration " *
+        "settles into a 2-cycle at residual ~1e-2 and CHEASE returns a different equilibrium than " *
+        "the input profiles define (seen on a pedestal scan: q_edge 11.3 vs 12.6, Ip -12%), with no " *
+        "error. 0.5 converged those cases to residual ~1e-9 and reproduced the g-file q and Ip; " *
+        "0.8 and 0.95 gave the same equilibrium. RELAX is not a field of CHEASE.jl's CHEASEnamelist, " *
+        "so it is appended to datain."; default=0.5)
+    chease_extra::Entry{String} = Entry{String}("-",
+        "Extra CHEASE namelist entries appended to datain, for parameters that CHEASE.jl's " *
+        "CHEASEnamelist lacks (e.g. the sigma-mesh edge packing \"NMESHC=1, NPOIDC=2, SOLPDC=0.7, " *
+        "CPLACE=0.95,0.99,1.0, CWIDTH=0.1,0.02,0.05\"). Comma-separated `NAME=value` items; array values " *
+        "are comma-separated too. Appended after RELAX, so a RELAX given here wins."; default="")
     run_MHD::Entry{Bool} = Entry{Bool}("-", "Whether to run MARS-Q MHD code"; default=true)  
     run_mode::Switch{Symbol} = Switch{Symbol}([:local, :batch], "-", "Whether to run MARS locally or submit to batch system"; default=:local)
     mars_coord::Switch{Symbol} = Switch{Symbol}([:normal, :transfer], "-", "Whether to run on the CHEASE coords or transfer to a geometric poloidal angle based coord. system"; default=:transfer)
@@ -670,6 +683,20 @@ function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
 
     # Write CHEASE namelist file
     CHEASE.write_CHEASEnamelist(chease_namelist, "datain")
+    # RELAX is not a CHEASEnamelist field: add it as the last entry of the namelist group
+    # (when an entry repeats, the last one wins in a Fortran namelist read).
+    datain = readlines("datain")
+    iend = findlast(l -> strip(l) == "&END", datain)
+    iend === nothing && error("datain written by CHEASE.jl has no &END line")
+    extra = ["  RELAX = $(par.chease_relax),"]
+    # par.chease_extra: "A=1, B=0.1,0.2, C=3" → one "  NAME = values," line per entry
+    for m in eachmatch(r"([A-Za-z][A-Za-z0-9_]*)\s*=\s*((?:[^=,]+)(?:,(?![^,=]*=)[^=,]+)*)", par.chease_extra)
+        push!(extra, "  $(uppercase(m[1])) = $(strip(m[2])),")
+    end
+    for (k, l) in enumerate(extra)
+        insert!(datain, iend + k - 1, l)
+    end
+    write("datain", join(datain, "\n") * "\n")
 
     # Clean up any stale CHEASE output files
     for f in readdir(pwd())
@@ -693,6 +720,21 @@ function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
     # Stale OUT*MAR were removed above and CHEASE opens them STATUS='NEW', so they exist only if
     # this run got that far; a CHEASE that dies part-way still leaves most of log_chease behind.
     isfile("OUTRMAR") && isfile("OUTVMAR") || error("CHEASE did not produce OUTRMAR/OUTVMAR — see log_chease")
+
+    # CHEASE does not fail when its nonlinear GS iteration stalls: it writes out whatever the
+    # last iterate was, which can be a different equilibrium from the input profiles. Its
+    # "NOT CONVERGED" message is printed even for good runs (EPSLON=1e-10 is rarely met), so
+    # judge by the final residual instead.
+    residuals = Float64[]
+    for l in eachline("log_chease")
+        m = match(r"RESIDU\s*=\s*([-+0-9.EeDd]+)", l)
+        m === nothing || push!(residuals, parse(Float64, replace(m[1], r"[Dd]" => "E")))
+    end
+    if !isempty(residuals) && residuals[end] > 1e-5
+        @warn "CHEASE nonlinear iteration stalled at residual $(residuals[end]) (RELAX=$(par.chease_relax)): " *
+              "the output equilibrium may not match the input profiles (check q and Ip against the input). " *
+              "Increase par.chease_relax."
+    end
 
     # basic checks on CHEASE output. Key names below match CHEASE's own log labels
     # (GEXP = Troyon normalized beta β_N, "Q AT 95% FLUX SURFACE" = q95, Q_ZERO/Q_EDGE
@@ -1185,8 +1227,7 @@ function write_exp_profiles(dd::IMAS.DD, mars_namelist)
             msg !== nothing && @info msg
 
             for (file, getter) in outputs
-                profile = getter(profiles)
-                profile ./= maximum(profile)
+                profile = getter(profiles) ./ maximum(getter(profiles))
                 write_profile_IN(file, s, profile)
             end
         else
