@@ -242,7 +242,7 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
     # make intrinsic sources consistent to start
     modify_electron_density = evolve_densities[:electrons] == :quasi_neutrality
     try
-        IMAS.intrinsic_sources!(dd; modify_electron_density)
+        IMAS.intrinsic_sources!(dd; modify_electron_density, actor.act.ActorSources.fast_density_knee)
     catch e
         isa(e, InterruptException) && rethrow(e)
         rethrow_if_dual_type_error(D, e)
@@ -269,7 +269,7 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
             @. arr = ifelse(isfinite(arr) & (arr >= 0.0), arr, 0.0)
         end
         try
-            IMAS.intrinsic_sources!(dd; modify_electron_density)
+            IMAS.intrinsic_sources!(dd; modify_electron_density, actor.act.ActorSources.fast_density_knee)
         catch e2
             isa(e2, InterruptException) && rethrow(e2)
             actor.soft_failures[:stale_sources] = get(actor.soft_failures, :stale_sources, 0) + 1
@@ -692,7 +692,7 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
         IMAS.unfreeze!(cp1d, :t_i_average)
 
         # refresh intrinsic sources with relaxed profiles
-        IMAS.intrinsic_sources!(dd; modify_electron_density)
+        IMAS.intrinsic_sources!(dd; modify_electron_density, actor.act.ActorSources.fast_density_knee)
 
         # Ensure quasi neutrality if densities are evolved
         # NOTE: check_evolve_densities() takes care of doing proper error handling for user inputs
@@ -1102,7 +1102,7 @@ function flux_match_errors(
     # evaluate intrinsic sources (i.e., target fluxes)
     evolve_densities = evolve_densities_dictionary(cp1d, par)
     modify_electron_density = evolve_densities[:electrons] == :quasi_neutrality
-    par.evolve_plasma_sources && IMAS.intrinsic_sources!(dd; bootstrap=false, modify_electron_density)
+    par.evolve_plasma_sources && IMAS.intrinsic_sources!(dd; bootstrap=false, modify_electron_density, actor.act.ActorSources.fast_density_knee)
     if par.consistent_fast_pressure
         refreeze_pressures!(cp1d)
     end
@@ -2189,7 +2189,7 @@ function ad_flux_match_errors!(
     if par.evolve_plasma_sources
         evolve_densities = evolve_densities_dictionary(cp1d_ad, par)
         modify_electron_density = evolve_densities[:electrons] == :quasi_neutrality
-        IMAS.intrinsic_sources!(dd_ad; bootstrap=false, modify_electron_density)
+        IMAS.intrinsic_sources!(dd_ad; bootstrap=false, modify_electron_density, actor.act.ActorSources.fast_density_knee)
         # the sources update the fast-ion densities, and with them the thermal densities that enter the radial force balance
         rotation_from_reference!(cp1d_ad, par)
     end
@@ -2284,6 +2284,9 @@ function ad_flux_match_errors!(
                     geometry.a, nx=neoc_par.yancc_nx, nalpha=neoc_par.yancc_nalpha, rtol=neoc_par.yancc_rtol,
                     cache=actor_neoc.yancc_caches[k], rho_s, rmin)
             end
+        elseif neoc_par.model == :yanccnn
+            neoc_flux_solutions = yanccnn_flux_solutions([NeoclassicalTransport.InputNEO(eqt_ad, cp1d_ad, i) for i in cp_gridpoints], cp1d_ad, cp_gridpoints;
+                model=neoc_par.yanccnn_model, neoc_par.warn_nn_train_bounds)
         else
             error("jacobian_method=:forward_ad does not support neoclassical model :$(neoc_par.model)")
         end
@@ -2296,6 +2299,8 @@ function ad_flux_match_errors!(
         neoc_m1d.grid_flux.rho_tor_norm = T.(par.rho_transport)
         if neoc_par.model == :changhinton
             GACODE.flux_gacode_to_imas((:ion_energy_flux,), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
+        elseif neoc_par.model == :yanccnn
+            GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
         else
             GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
         end
