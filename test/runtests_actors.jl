@@ -49,6 +49,11 @@ end
     for ion in cp1d.ion
         @test ion.rotation_frequency_tor ≈ IMAS.sonic2ωtor(cp1d, ion; poloidal_flow=:analytic, eqt)
     end
+
+    # time-dependent step: the ∂/∂t momentum term uses the same poloidal flow model as the ion rotations
+    act.ActorFluxMatcher.Δt = 0.01
+    FUSE.ActorFluxMatcher(dd, act)
+    @test cp1d.rotation_frequency_tor_sonic ≈ IMAS.ωtor2sonic(cp1d; ind=im, poloidal_flow=:analytic, eqt)
 end
 
 @testset "neoclassical yanccnn" begin

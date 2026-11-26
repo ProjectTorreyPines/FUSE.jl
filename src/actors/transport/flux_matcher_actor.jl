@@ -290,7 +290,7 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
         # have happened between t-1 and tnow outside of the flux matcher.
         # The flux_macher then temporarily adds a "∂/∂t implicit" term to this to
         # account for changes that occur because of transport predictions.
-        IMAS.time_derivative_source!(dd)
+        IMAS.time_derivative_source!(dd; poloidal_flow=rotation_poloidal_flow(par))
     end
 
     @assert nand(typeof(actor.actor_ct.actor_neoc) <: ActorNoOperation, typeof(actor.actor_ct.actor_turb) <: ActorNoOperation) "Unable to fluxmatch when all transport actors are turned off"
@@ -710,7 +710,7 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
     # remove the temporary `∂/∂t implicit` term and update the full `∂/∂t` term
     if !isinf(par.Δt)
         deleteat!(dd.core_sources.source, :time_derivative, "identifier.name" => "∂/∂t implicit")
-        IMAS.time_derivative_source!(dd)
+        IMAS.time_derivative_source!(dd; poloidal_flow=rotation_poloidal_flow(par))
     end
 
     # free pressure expressions
@@ -1110,7 +1110,7 @@ function flux_match_errors(
     par.evolve_plasma_sources && rotation_from_reference!(cp1d, par)
 
     if par.Δt < Inf
-        IMAS.time_derivative_source!(dd, initial_cp1d, par.Δt; name="∂/∂t implicit")
+        IMAS.time_derivative_source!(dd, initial_cp1d, par.Δt; name="∂/∂t implicit", poloidal_flow=rotation_poloidal_flow(par))
     end
 
     # handle fixed widths in TJLF: found at the first evaluation of this flux-matching solve, then held
@@ -1479,6 +1479,16 @@ function rotation_from_reference!(cp1d::IMAS.core_profiles__profiles_1d, par::Ov
         ion.rotation_frequency_tor = IMAS.sonic2ωtor(cp1d, ion; par.poloidal_flow, eqt)
     end
     return cp1d
+end
+
+"""
+    rotation_poloidal_flow(par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+
+Poloidal flow model of the ion rotations: the selected `poloidal_flow` when the main ion rotation is the rotation reference,
+`:none` otherwise (the ion rotations are then the expressions of the ExB rotation)
+"""
+function rotation_poloidal_flow(par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+    return uses_main_ion_rotation(par) ? par.poloidal_flow : :none
 end
 
 function rotation_eqt(cp1d::IMAS.core_profiles__profiles_1d, par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
@@ -2197,7 +2207,7 @@ function ad_flux_match_errors!(
     # Source from the change the flux matcher makes to the profiles over Δt, as in flux_match_errors:
     # its derivative grows as 1/Δt and dominates the Jacobian for short time steps
     if par.Δt < Inf
-        IMAS.time_derivative_source!(dd_ad, initial_cp1d, par.Δt; name="∂/∂t implicit")
+        IMAS.time_derivative_source!(dd_ad, initial_cp1d, par.Δt; name="∂/∂t implicit", poloidal_flow=rotation_poloidal_flow(par))
     end
 
     # Build InputTGLF from dd_ad (Dual-typed)
