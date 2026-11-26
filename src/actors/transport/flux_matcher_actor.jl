@@ -2300,7 +2300,7 @@ function ad_flux_match_errors!(
         if neoc_par.model == :changhinton
             GACODE.flux_gacode_to_imas((:ion_energy_flux,), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
         elseif neoc_par.model == :yanccnn
-            GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
+            GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad; momentum_convention=:neo)
         else
             GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
         end
