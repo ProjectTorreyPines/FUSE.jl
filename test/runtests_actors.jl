@@ -20,6 +20,41 @@ using Test
     FUSE.ActorFluxMatcher(dd, act)
 end
 
+@testset "fluxmatcher simple: step limit and restart file" begin
+    ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
+    dd0 = IMAS.dd()
+    FUSE.init(dd0, ini, act)
+    act.ActorTGLF.model = :TGLFNN
+    act.ActorFluxMatcher.algorithm = :simple
+    act.ActorFluxMatcher.evolve_pedestal = false
+    act.ActorFluxMatcher.step_limit = 0.3
+    act.ActorFluxMatcher.consistent_fast_pressure = true # the residual does not depend on the evaluations made before it
+    mktempdir() do dir
+        # 6 iterations in one run
+        act.ActorFluxMatcher.restart_file = joinpath(dir, "one.json")
+        act.ActorFluxMatcher.max_iterations = 6
+        one = FUSE.ActorFluxMatcher(deepcopy(dd0), act)
+        @test isfile(act.ActorFluxMatcher.restart_file)
+        # the same iterations in two runs: the second continues from the file of the first, on the dd the first started from
+        act.ActorFluxMatcher.restart_file = joinpath(dir, "two.json")
+        act.ActorFluxMatcher.max_iterations = 3
+        first = FUSE.ActorFluxMatcher(deepcopy(dd0), act)
+        second = FUSE.ActorFluxMatcher(deepcopy(dd0), act)
+        both = vcat(first.err_history, second.err_history)
+        @test length(one.err_history) == 7
+        @test length(both) == 8
+        for k in eachindex(one.err_history)
+            @test both[k] ≈ one.err_history[k] rtol = 1e-8
+        end
+        # no gradient moves by more than the limit in one iteration
+        state = FUSE.flux_match_simple_load(act.ActorFluxMatcher.restart_file, second.par, length(second.z_solution))
+        @test all(x -> 0.0 < x <= 0.3, state.limit)
+        # a file written for other radii is refused
+        act.ActorFluxMatcher.rho_transport = collect(act.ActorFluxMatcher.rho_transport)[1:end-1]
+        @test_throws AssertionError FUSE.ActorFluxMatcher(deepcopy(dd0), act)
+    end
+end
+
 @testset "neoclassical yanccnn" begin
     ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
     dd = IMAS.dd()
