@@ -27,7 +27,8 @@ mutable struct ActorTEQUILA{D,P} <: CompoundAbstractActor{D,P}
     par::OverrideParameters{P,FUSEparameters__ActorTEQUILA{P}}
     act::ParametersAllActors{P}
     shot::Union{Nothing,TEQUILA.Shot}
-    ψbound::D
+    ψbound::Union{Nothing,D}
+    ψbound_time::Float64
     old_boundary_outline_r::Vector{D}
     old_boundary_outline_z::Vector{D}
 end
@@ -82,7 +83,7 @@ function ActorTEQUILA(dd::IMAS.DD{D}, par::FUSEparameters__ActorTEQUILA{P}, act:
     if D <: ForwardDiff.Dual && par.solver !== :veq
         throw(ArgumentError("ActorTEQUILA with a Dual-typed dd requires ActorTEQUILA.solver = :veq (the Picard solver does not propagate derivatives)"))
     end
-    return ActorTEQUILA(dd, par, act, nothing, D(0.0), D[], D[])
+    return ActorTEQUILA(dd, par, act, nothing, nothing, NaN, D[], D[])
 end
 
 """
@@ -192,9 +193,13 @@ function _step(actor::ActorTEQUILA)
     eqt = dd.equilibrium.time_slice[]
     eqt1d = eqt.profiles_1d
 
-    # BCL 5/30/23: ψbound should be set time dependently, related to the flux swing of the OH coils
-    #              For now setting to zero as initial eqt1d.psi profile from prepare() can be nonsense
-    actor.ψbound = D(0.0)
+    # The flux of the boundary starts at zero (the initial eqt1d.psi profile from prepare() can be nonsense) and is
+    # advanced in time by ActorEquilibrium with the loop voltage (advance_ψbound!), which relates it to the flux
+    # swing of the OH coils
+    if actor.ψbound === nothing
+        actor.ψbound = D(0.0)
+        actor.ψbound_time = dd.global_time
+    end
 
     Ip_target = eqt.global_quantities.ip
     if par.fixed_grid === :poloidal
@@ -407,7 +412,7 @@ function _finalize(actor::ActorTEQUILA{D,P}) where {D<:Real,P<:Real}
         iso_cps = VacuumFields.boundary_iso_control_points(shot, 0.999; weight=act.ActorPFactive.boundary_weight)
 
         # Flux control points
-        mag = VacuumFields.FluxControlPoint{D}(eqt.global_quantities.magnetic_axis.r, eqt.global_quantities.magnetic_axis.z, psia, 1.0)
+        mag = VacuumFields.FluxControlPoint{D}(eqt.global_quantities.magnetic_axis.r, eqt.global_quantities.magnetic_axis.z, psia - psib + ψbound, 1.0)
         flux_cps = VacuumFields.FluxControlPoint{D}[mag]
         strike_weight = act.ActorPFactive.strike_points_weight / length(eqt.boundary.strike_point)
         strike_cps = [VacuumFields.FluxControlPoint{D}(strike_point.r, strike_point.z, ψbound, strike_weight) for strike_point in eqt.boundary.strike_point]
@@ -420,9 +425,23 @@ function _finalize(actor::ActorTEQUILA{D,P}) where {D<:Real,P<:Real}
 
         # Coils locations
         coils = VacuumFields.MultiCoils(dd.pf_active; active_only=true)
+        # ohmic coils that are not fitted keep the current ActorEquilibrium advanced with the boundary flux
+        fixed_coils = eltype(coils)[]
+        if act.ActorEquilibrium.ψbound_ohmic
+            fixed_coils = [VacuumFields.MultiCoil(coil) for coil in dd.pf_active.coil if IMAS.is_ohmic_coil(coil) && !VacuumFields.is_active(coil)]
+        end
 
         # from fixed boundary to free boundary via VacuumFields
-        psi_free_rz = VacuumFields.fixed2free(shot, coils, Rgrid, Zgrid; iso_cps, flux_cps, saddle_cps, ψbound, λ_regularize=-1.0)
+        # NOTE: VacuumFields' own `ψbound` is a constant added to the map that no current produces (it cancels in
+        #       the coil fit when the flux targets carry it too). Here the coils supply the flux of the boundary:
+        #       the targets are at ψbound and the map is the flux of the plasma and coil currents alone.
+        psi_free_rz = VacuumFields.fixed2free(shot, coils, Rgrid, Zgrid; iso_cps, flux_cps, saddle_cps, ψbound=0.0, fixed_coils, λ_regularize=-1.0)
+        if !isempty(fixed_coils)
+            # fixed2free takes the fixed coils into account in the fit but leaves their flux out of the map
+            for (i, r) in enumerate(Rgrid), (j, z) in enumerate(Zgrid)
+                psi_free_rz[j, i] += sum(VacuumFields.ψ(coil, r, z) for coil in fixed_coils)
+            end
+        end
         eq2d.psi .= psi_free_rz'
 
         VacuumFields.update_currents!(dd.pf_active.coil, coils; active_only=true)

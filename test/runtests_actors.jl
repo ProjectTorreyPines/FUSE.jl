@@ -259,6 +259,50 @@ end
     @test !isempty(targets) && all(==(held), targets)
 end
 
+@testset "ActorEquilibrium advances the flux of the plasma boundary by the loop voltage" begin
+    ohmic(dd) = [coil for coil in dd.pf_active.coil if IMAS.is_ohmic_coil(coil) && !FUSE.VacuumFields.is_active(coil)]
+    function ohmic_flux(dd, pr, pz)
+        coils = [FUSE.VacuumFields.MultiCoil(coil) for coil in ohmic(dd)]
+        return sum(sum(FUSE.VacuumFields.ψ(coil, r, z) for coil in coils) for (r, z) in zip(pr, pz)) / length(pr)
+    end
+    for model in (:FRESCO, :TEQUILA)
+        ini, act = FUSE.case_parameters(:D3D, :default)
+        dd = IMAS.dd()
+        FUSE.init(dd, ini, act)
+        act.ActorEquilibrium.model = model
+        act.ActorFRESCO.nR = 65
+        act.ActorFRESCO.nZ = 65
+        act.ActorEquilibrium.ψbound_from = :vloop_edge
+        actor = FUSE.ActorEquilibrium(dd, act.ActorEquilibrium, act; ip_from=:core_profiles)
+
+        # at one time the level is held
+        FUSE.finalize(FUSE.step(actor))
+        held = actor.eq_actor.ψbound
+        FUSE.latest_equilibrium_grids!(dd)
+        FUSE.finalize(FUSE.step(actor))
+        @test actor.eq_actor.ψbound == held
+        psib = dd.equilibrium.time_slice[].global_quantities.psi_boundary
+
+        # a time step later it has moved by the loop voltage times the time step, and the ohmic coils supply that flux
+        eqt = dd.equilibrium.time_slice[]
+        Δψ = IMAS.vloop(dd.core_profiles.profiles_1d[], eqt; method=:edge) * 0.1
+        pr, pz = copy(eqt.boundary.outline.r), copy(eqt.boundary.outline.z)
+        ψohmic = ohmic_flux(dd, pr, pz)
+        FUSE.latest_equilibrium_grids!(dd)
+        dd.global_time += 0.1
+        actor.par.ψbound_ohmic = true
+        FUSE.finalize(FUSE.step(actor))
+        @test !isempty(ohmic(dd))
+        @test actor.eq_actor.ψbound ≈ held + Δψ rtol = 1e-12
+        @test ohmic_flux(dd, pr, pz) - ψohmic ≈ Δψ rtol = 1e-10
+        # the boundary of the free-boundary solution follows (to the coil fit's offset from its target)
+        @test dd.equilibrium.time_slice[].global_quantities.psi_boundary - psib ≈ Δψ rtol = 1e-2
+        if model == :FRESCO
+            @test all(cp.target == actor.eq_actor.ψbound for cp in actor.eq_actor.canvas.flux_cps)
+        end
+    end
+end
+
 @testset "ActorCoreRadHeatFlux" begin
     ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
     dd = IMAS.dd()
