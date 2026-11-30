@@ -27,6 +27,7 @@ mutable struct ActorFRESCO{D,P} <: CompoundAbstractActor{D,P}
     profile::Union{Nothing,FRESCO.PressureJt}
     converged::Bool
     ψbound::Union{Nothing,D}
+    ψbound_time::Float64
 end
 
 """
@@ -70,7 +71,7 @@ end
 function ActorFRESCO(dd::IMAS.DD{D}, par::FUSEparameters__ActorFRESCO{P}, act::ParametersAllActors{P}; kw...) where {D<:Real,P<:Real}
     logging_actor_init(ActorFRESCO)
     par = OverrideParameters(par; kw...)
-    return ActorFRESCO(dd, par, act, nothing, nothing, true, nothing)
+    return ActorFRESCO(dd, par, act, nothing, nothing, true, nothing, NaN)
 end
 
 """
@@ -113,13 +114,15 @@ function _step(actor::ActorFRESCO{D,P}) where {D<:Real,P<:Real}
         act.ActorPFactive.x_points_weight,
         act.ActorPFactive.strike_points_weight)
     # The strike points' flux targets are the only constraint on the absolute flux level (the boundary's iso points
-    # and the x-points' saddle points are level-free). Hold that level at the one of the first call, as ActorTEQUILA
-    # holds its ψbound: targeting each call's incoming psi_boundary lets the coil fit's offset from its target add up
-    # when the same actor is called repeatedly (ActorStationaryPlasma, ActorDynamicPlasma), so the level, the coil
-    # currents and the shape drift from call to call and the loop has no fixed point.
+    # and the x-points' saddle points are level-free). The level is the actor's ψbound: the one of the first call,
+    # advanced in time by ActorEquilibrium with the loop voltage (advance_ψbound!). Targeting each call's incoming
+    # psi_boundary instead lets the coil fit's offset from its target add up when the same actor is called
+    # repeatedly (ActorStationaryPlasma, ActorDynamicPlasma): the level, the coil currents and the shape drift from
+    # call to call and the loop has no fixed point.
     ψin = eqt.global_quantities.psi_boundary
     if actor.ψbound === nothing
         actor.ψbound = ψin
+        actor.ψbound_time = dd.global_time
     end
     for cp in eqt_control_points.flux_cps
         if cp.target == ψin # the strike points (not, e.g., a flux target at the magnetic axis)

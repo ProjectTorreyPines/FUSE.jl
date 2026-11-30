@@ -127,12 +127,15 @@ end
     yanccnn_flux_solutions(input_neos::AbstractVector{<:NeoclassicalTransport.InputNEO}, cp1d::IMAS.core_profiles__profiles_1d, gridpoint_cps::AbstractVector{Int}; model::String, warn_nn_train_bounds::Bool)
 
 Yancc-NN fluxes at every radius (one batched evaluation of the surrogate) with one particle flux for each ion
-of `cp1d`. The surrogate has a bulk ion and one lumped impurity: the bulk flux is shared among the hydrogenic
+of `cp1d`. The electron density and temperature of `cp1d` at each radius are inputs of the surrogate, next to
+the dimensionless ones of the `InputNEO` (models with a name ending in `_unitless` use the latter alone). The surrogate has a bulk ion and one lumped impurity: the bulk flux is shared among the hydrogenic
 ions and the impurity flux among the impurities, both in proportion to the thermal densities (which keeps the
 charge flux of the lumped species).
 """
 function yanccnn_flux_solutions(input_neos::AbstractVector{<:NeoclassicalTransport.InputNEO}, cp1d::IMAS.core_profiles__profiles_1d, gridpoint_cps::AbstractVector{Int}; model::String, warn_nn_train_bounds::Bool)
-    sols = NeoclassicalTransport.run_yanccnn(input_neos; model, warn_nn_train_bounds)
+    ne = cp1d.electrons.density[gridpoint_cps]
+    Te = cp1d.electrons.temperature[gridpoint_cps]
+    sols = NeoclassicalTransport.run_yanccnn(input_neos; ne, Te, model, warn_nn_train_bounds)
     hydrogenic = [ion.element[1].z_n == 1.0 for ion in cp1d.ion]
     return map(sols, gridpoint_cps) do sol, gridpoint_cp
         dens = [ion.density_thermal[gridpoint_cp] for ion in cp1d.ion]
