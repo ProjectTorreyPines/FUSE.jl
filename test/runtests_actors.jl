@@ -40,6 +40,12 @@ end
     cp1d = dd.core_profiles.profiles_1d[]
     @test length(m1d.ion) == length(cp1d.ion)
     @test all(length(sol.PARTICLE_FLUX_i) == length(cp1d.ion) for sol in actor.flux_solutions)
+    # the model of the dimensionless inputs alone gives other fluxes
+    act.ActorNeoclassical.yanccnn_model = "yanccnn_mastu+nstx_flux_unitless"
+    actor_unitless = FUSE.ActorNeoclassical(deepcopy(dd), act)
+    @test all(isfinite(sol.ENERGY_FLUX_i) for sol in actor_unitless.flux_solutions)
+    @test actor_unitless.flux_solutions[1].ENERGY_FLUX_i != actor.flux_solutions[1].ENERGY_FLUX_i
+    act.ActorNeoclassical.yanccnn_model = "yanccnn_mastu+nstx_flux"
 
     # flux matching with both Jacobian methods
     act.ActorTGLF.model = :TGLFNN
