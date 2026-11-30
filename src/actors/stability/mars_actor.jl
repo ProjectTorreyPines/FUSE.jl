@@ -44,6 +44,18 @@ Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor
     coil_set::Entry{String} = Entry{String}("-",
         "Name prefix of the dd.coils_non_axisymmetric coils used for coil_surface (MARS takes one coil surface, " *
         "so one set at a time), e.g. \"I\" or \"C\" for the DIII-D I- or C-coils"; default="I")
+    coil_current::Entry{Float64} = Entry{Float64}("A",
+        "Physical current per coil for the coil_surface coils, converted to MARS FEEDBACK FEEDI " *
+        "(amp-turns: multiplied by the coils' `turns`). The toroidal array geometry — number of " *
+        "coils, their toroidal centres and extent — is taken from dd.coils_non_axisymmetric, so " *
+        "only the current is set here. 0 leaves FEEDI to mars_overrides.FEEDBACK[:FEEDI]"; default=0.0)
+    coil_phase::Entry{Vector{Float64}} = Entry{Vector{Float64}}("°",
+        "Phase of the coil current for each poloidal coil row (e.g. upper, lower), applied as " *
+        "FEEDI·exp(i·phase). A single value is used for every row; empty means zero"; default=Float64[])
+    coil_pattern::Entry{Vector{Float64}} = Entry{Vector{Float64}}("-",
+        "Relative current in each toroidal coil of a row, ordered by increasing toroidal angle in " *
+        "[0, 2π). Empty uses the standard DIII-D pattern for the run's toroidal harmonic n " *
+        "(MARS.toroidal_pattern). This is an experimental choice, not geometry, hence a parameter"; default=Float64[])
     growth_rate_guess::Entry{Vector{Float64}} =
         Entry{Vector{Float64}}("-", "Initial guess [Re, Im] for the complex eigenvalue for linear stability runs (sets MARS TALPHA1), in the Alfvén-time-normalized units MARS reports: Re = growth rate·τ_A, Im = frequency·τ_A. A single element is taken as a real guess. Set this to something large and preferably real to end up with something tractable."; default=[0.1, 0.0])
     run_equilibrium::Entry{Bool} = Entry{Bool}("-", "Whether to run equilibrium solver"; default=true)
@@ -149,6 +161,9 @@ mutable struct ActorMars{D,P} <: SingleAbstractActor{D,P}
                 k ∈ keys(mars_overrides.FEEDBACK) &&
                     error("$k cannot be set via mars_overrides when coil_surface=true — the coil geometry sets it.")
             end
+            par.coil_current != 0.0 && :FEEDI ∈ keys(mars_overrides.FEEDBACK) &&
+                error("FEEDI cannot be set via mars_overrides when coil_current is set — " *
+                      "coil_current derives it. Use one or the other.")
         end
         mars_nl = mars_inputs === nothing ? MARSnamelist() : mars_inputs
         apply_overrides!(mars_nl, mars_overrides)
@@ -923,10 +938,39 @@ function configure_coils!(mars_namelist, dd::IMAS.DD, par)
         nconvcs=mars_nconvcs(par.mars_coord), origin=(R00, Z00), surfaces)
 
     fb = mars_namelist.FEEDBACK
-    length(fb.FEEDI) == size(coils, 1) ||
-        error("$(size(coils, 1)) coil rows but FEEDI has $(length(fb.FEEDI)) entries; set one coil current per row " *
-              "via mars_overrides.FEEDBACK[:FEEDI]")
-    fb.NCOIL, fb.IFEED, fb.FCCHI, fb.FWCHI = size(coils, 1), IFEED, FCCHI, FWCHI
+    ncoil = size(coils, 1)
+    if par.coil_current != 0.0
+        # Physical current -> FEEDI. The toroidal array (number of coils, their centres and extent,
+        # and the turns) comes from dd; without it only the plain normalization is available.
+        B0, R0 = chease_normalization(dd)
+        n_tor = abs(mars_namelist.BASIC.RNTOR)
+        geom = coil_geometry(dd, par)
+        length(geom) == ncoil || isempty(geom) ||
+            error("coil_geometry found $(length(geom)) coil row(s) but coil_endpoints found $ncoil")
+        pattern = isempty(par.coil_pattern) ? nothing : par.coil_pattern
+
+        phases = if isempty(par.coil_phase)
+            zeros(ncoil)
+        elseif length(par.coil_phase) == 1
+            fill(float(par.coil_phase[1]), ncoil)
+        elseif length(par.coil_phase) == ncoil
+            collect(float.(par.coil_phase))
+        else
+            error("coil_phase has $(length(par.coil_phase)) entries but there are $ncoil coil row(s); " *
+                  "give one phase per row, a single value for all, or none")
+        end
+
+        amp = map(1:ncoil) do k
+            g = isempty(geom) ? (; phi_centres=nothing, dphi=nothing, turns=1.0) : geom[k]
+            MARS.calculate_MARS_coil_current(par.coil_current, R0, B0; n=n_tor, g.phi_centres, g.dphi, pattern, g.turns)
+        end
+        fb.FEEDI = amp .* cis.(deg2rad.(phases))
+        @info "Coil current: $(par.coil_current) A -> FEEDI" FEEDI = round.(fb.FEEDI; sigdigits=5) n_tor turns = isempty(geom) ? 1.0 : [g.turns for g in geom] dphi_deg = isempty(geom) ? missing : round.(rad2deg.([g.dphi for g in geom]); digits=2)
+    end
+    length(fb.FEEDI) == ncoil ||
+        error("$ncoil coil rows but FEEDI has $(length(fb.FEEDI)) entries; set the coil_current actor " *
+              "parameter, or one coil current per row via mars_overrides.FEEDBACK[:FEEDI]")
+    fb.NCOIL, fb.IFEED, fb.FCCHI, fb.FWCHI = ncoil, IFEED, FCCHI, FWCHI
     @info "Coils: NCOIL=$(fb.NCOIL), IFEED=$IFEED (s=$(round(s[IFEED]; digits=4))), FCCHI=$(round.(FCCHI; digits=5)), " *
           "FWCHI=$(round.(FWCHI; digits=5)); coil ends lie within $(round(maximum(dist); sigdigits=3)) m of the surface"
 
@@ -1485,6 +1529,58 @@ function coil_endpoints(dd::IMAS.DD, par)
     isempty(rows) && error("no dd.coils_non_axisymmetric coil named \"$(par.coil_set)*\" has conductor start_points (r, z)")
     return permutedims(reduce(hcat, rows))
 end
+
+"""
+    coil_geometry(dd, par) -> Vector of (; phi_centres, dphi, turns)
+
+Toroidal geometry of each poloidal coil row of `par.coil_set`, for [`MARS.calculate_MARS_coil_current`](@ref): the
+toroidal centre of every coil in the row [rad], the toroidal extent of one coil [rad], and its
+number of turns. Rows are matched to [`coil_endpoints`](@ref) by the same (R,Z) projection.
+
+Angles are unwrapped about each coil's circular mean before taking its extent: a coil straddling
+φ = ±π (DIII-D's C199 does) otherwise reports an extent of ~2π from `maximum - minimum`.
+
+Empty when `dd.coils_non_axisymmetric` holds no coils, i.e. when the geometry came from
+`par.coils_RZ`; the caller then falls back to the plain FEEDI normalization.
+"""
+function coil_geometry(dd::IMAS.DD, par)
+    isempty(dd.coils_non_axisymmetric.coil) && return NamedTuple[]
+    rows = Vector{Vector{Float64}}()                 # (R,Z) projection, as in coil_endpoints
+    phis = Vector{Vector{Float64}}()                 # toroidal centre of each coil in the row
+    exts = Vector{Vector{Float64}}()                 # toroidal extent of each coil in the row
+    turns = Float64[]
+    for coil in dd.coils_non_axisymmetric.coil, cond in coil.conductor
+        startswith(coil.name, par.coil_set) || continue
+        pts = cond.elements.start_points
+        (ismissing(pts, :r) || ismissing(pts, :phi)) && continue
+        r, z, φ = pts.r, pts.z, pts.phi
+        d, i, j = -1.0, 1, 1
+        for a in eachindex(r), b in a+1:lastindex(r)
+            dab = hypot(r[a] - r[b], z[a] - z[b])
+            dab > d && ((d, i, j) = (dab, a, b))
+        end
+        row = z[i] >= z[j] ? [r[i], z[i], r[j], z[j]] : [r[j], z[j], r[i], z[i]]
+
+        # circular mean, then angles relative to it: immune to the ±π branch cut
+        μ = angle(sum(cis, φ))
+        rel = [angle(cis(f - μ)) for f in φ]
+        centre, extent = μ + (maximum(rel) + minimum(rel)) / 2, maximum(rel) - minimum(rel)
+
+        k = findfirst(q -> maximum(abs.(row .- q)) < 1e-3, rows)
+        if k === nothing
+            push!(rows, row)
+            push!(phis, [centre])
+            push!(exts, [extent])
+            push!(turns, coil.turns)
+        else
+            push!(phis[k], centre)
+            push!(exts[k], extent)
+        end
+    end
+    return [(; phi_centres=phis[k], dphi=sum(exts[k]) / length(exts[k]), turns=turns[k])
+            for k in eachindex(rows)]
+end
+
 
 function offset_boundary(xs, ys, d)
     ds = sqrt.(diff(xs).^2 .+ diff(ys).^2)
