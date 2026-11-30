@@ -54,6 +54,7 @@ end
     act.ActorFluxMatcher.Δt = 0.01
     FUSE.ActorFluxMatcher(dd, act)
     @test cp1d.rotation_frequency_tor_sonic ≈ IMAS.ωtor2sonic(cp1d; ind=im, poloidal_flow=:analytic, eqt)
+end
 
 @testset "fluxmatcher simple: step limit and restart file" begin
     ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
