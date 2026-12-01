@@ -112,6 +112,8 @@
 │  ├─ <a href='act_details.html#act.ActorDynamicPlasma.evolve_sawteeth'>evolve_sawteeth</a>
 │  ├─ <a href='act_details.html#act.ActorDynamicPlasma.ip_controller'>ip_controller</a>
 │  ├─ <a href='act_details.html#act.ActorDynamicPlasma.time_derivatives_sources'>time_derivatives_sources</a>
+│  ├─ <a href='act_details.html#act.ActorDynamicPlasma.replay_before_sources'>replay_before_sources</a>
+│  ├─ <a href='act_details.html#act.ActorDynamicPlasma.current_after_sources'>current_after_sources</a>
 │  ├─ <a href='act_details.html#act.ActorDynamicPlasma.max_consecutive_substep_failures'>max_consecutive_substep_failures</a>
 │  └─ <a href='act_details.html#act.ActorDynamicPlasma.verbose'>verbose</a>
 ├─ <span class="sgr1">ActorEGGO</span>
@@ -185,6 +187,8 @@
 │  ├─ <a href='act_details.html#act.ActorFluxMatcher.evolve_Te'>evolve_Te</a>
 │  ├─ <a href='act_details.html#act.ActorFluxMatcher.evolve_densities'>evolve_densities</a>
 │  ├─ <a href='act_details.html#act.ActorFluxMatcher.evolve_rotation'>evolve_rotation</a>
+│  ├─ <a href='act_details.html#act.ActorFluxMatcher.rotation_reference'>rotation_reference</a>
+│  ├─ <a href='act_details.html#act.ActorFluxMatcher.poloidal_flow'>poloidal_flow</a>
 │  ├─ <a href='act_details.html#act.ActorFluxMatcher.evolve_pedestal'>evolve_pedestal</a>
 │  ├─ <a href='act_details.html#act.ActorFluxMatcher.evolve_plasma_sources'>evolve_plasma_sources</a>
 │  ├─ <a href='act_details.html#act.ActorFluxMatcher.consistent_fast_pressure'>consistent_fast_pressure</a>
@@ -356,6 +360,7 @@
 │  ├─ <a href='act_details.html#act.ActorPedestal.tau_n'>tau_n</a>  [s]
 │  ├─ <a href='act_details.html#act.ActorPedestal.density_ratio_L_over_H'>density_ratio_L_over_H</a>
 │  ├─ <a href='act_details.html#act.ActorPedestal.zeff_ratio_L_over_H'>zeff_ratio_L_over_H</a>
+│  ├─ <a href='act_details.html#act.ActorPedestal.LH_power_model'>LH_power_model</a>
 │  ├─ <a href='act_details.html#act.ActorPedestal.nn_model'>nn_model</a>
 │  ├─ <a href='act_details.html#act.ActorPedestal.nn_efit_form'>nn_efit_form</a>
 │  ├─ <a href='act_details.html#act.ActorPedestal.nn_state_source'>nn_state_source</a>
@@ -514,6 +519,7 @@
 │  ├─ <a href='act_details.html#act.ActorTGLF.warn_nn_train_bounds'>warn_nn_train_bounds</a>
 │  ├─ <a href='act_details.html#act.ActorTGLF.custom_input_files'>custom_input_files</a>
 │  ├─ <a href='act_details.html#act.ActorTGLF.lump_ions'>lump_ions</a>
+│  ├─ <a href='act_details.html#act.ActorTGLF.parallel_flow'>parallel_flow</a>
 │  ├─ <a href='act_details.html#act.ActorTGLF.save_input_tglfs_to_folder'>save_input_tglfs_to_folder</a>
 │  └─ <a href='act_details.html#act.ActorTGLF.MXH_modes'>MXH_modes</a>
 ├─ <span class="sgr1">ActorTJLFEP</span>
@@ -592,4 +598,4 @@
    ├─ <a href='act_details.html#act.ActorZMQ.timeout_ms'>timeout_ms</a>  [ms]
    ├─ <a href='act_details.html#act.ActorZMQ.enabled'>enabled</a>
    └─ <a href='act_details.html#act.ActorZMQ.exit_on_timeout'>exit_on_timeout</a>
-</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="ini.html">« <code>ini</code> Parameters</a><a class="docs-footer-nextpage" href="develop.html">Development »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 1 December 2026 02:46">Tuesday 1 December 2026</span>. Using Julia version 1.13.4.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="ini.html">« <code>ini</code> Parameters</a><a class="docs-footer-nextpage" href="develop.html">Development »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 1 December 2026 22:09">Tuesday 1 December 2026</span>. Using Julia version 1.13.4.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
