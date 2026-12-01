@@ -34,6 +34,9 @@ Base.@kwdef mutable struct FUSEparameters__ParametersStudyPostdictive{T<:Real} <
     qmin_desired::Entry{Float64} = Entry{Float64}("-", "ActorQED and ActorSawteethSource qmin_desired (ActorDynamicPlasma sets ActorQED.qmin_desired to 1.0 if ≤ 0 with evolve_sawteeth and to 0.0 without, and passes it to ActorSawteethSource)"; default=1.0, check=x -> @assert x >= 0 "qmin_desired must be >= 0")
     sawteeth_period::Entry{Float64} = Entry{Float64}("s", "ActorSawteethSource.period: keep flattening this long after the last sawtooth"; default=0.25)
     nbi_power_weighted_fractions::Entry{Bool} = Entry{Bool}("-", "DIII-D: beam component fractions power-weighted over the simulated window (false: per-component maximum over the shot)"; default=false)
+    drop_bad_time_slices::Entry{Bool} =
+        Entry{Bool}("-", "Drop the experimental time slices that cannot be used, and survive a single failed step of the run, instead of failing the shot " *
+                         "(the case must support `bad_time_slices`, e.g. :D3D); what was dropped and why goes to bad_time_slices.json"; default=false)
 end
 
 mutable struct StudyPostdictive{T<:Real} <: AbstractStudy
@@ -95,7 +98,7 @@ function run_postdictive_case(study::StudyPostdictive, shot::Int; kw_case_parame
             # these may be unset (missing), which reading them as sty.<name> refuses
             start_time, end_time, qed_δt = (getproperty(sty, name, missing) for name in (:start_time, :end_time, :qed_δt))
             run_postdictive_case(device, shot; savedir, sty.reconstruction, sty.verbose, start_time, end_time, sty.δt, sty.δt_exact, qed_δt,
-                sty.qmin_desired, sty.sawteeth_period, sty.nbi_power_weighted_fractions, act_overrides=study.act, kw_case_parameters)
+                sty.qmin_desired, sty.sawteeth_period, sty.nbi_power_weighted_fractions, sty.drop_bad_time_slices, act_overrides=study.act, kw_case_parameters)
         end
     end
 end
@@ -125,6 +128,7 @@ function run_postdictive_case!(
     sawteeth_period::Float64=0.25,
     nbi_power_weighted_fractions::Bool=false,
     act_overrides::Union{Nothing,ParametersAllActors}=nothing,
+    drop_bad_time_slices::Bool=false,
     kw_case_parameters::Dict{Symbol,Any}
 )
 
@@ -138,30 +142,42 @@ function run_postdictive_case!(
     @info "StudyPostdictive: case_parameters($(repr(device)), $shot; $(repr(kw_case_parameters))...)"
     # DIII-D: the source tree of each equilibrium slice (case_parameters' EFIT_fallback_tree)
     efit_provenance = device === :D3D ? Dict{String,Any}() : nothing
-    kw_case = efit_provenance === nothing ? kw_case_parameters : merge(kw_case_parameters, Dict{Symbol,Any}(:efit_provenance => efit_provenance))
+    bad_time_slices = drop_bad_time_slices ? BadTimeSlices() : nothing
+    kw_case = copy(kw_case_parameters)
+    efit_provenance === nothing || (kw_case[:efit_provenance] = efit_provenance)
+    bad_time_slices === nothing || (kw_case[:bad_time_slices] = bad_time_slices)
     ini, act = FUSE.case_parameters(device, shot; kw_case...)
     if !ismissing(start_time)
         ini.time.simulation_start = start_time
     end
 
-    # time window
-    t0 = ini.time.simulation_start # start_time should be early in the shot, when otherwise ohmic current will be wrong
-    final_time = ini.general.dd.equilibrium.time[end]
-    if !ismissing(end_time)
-        final_time = min(end_time, final_time)
+    # time window, from the simulation start (which init_dropping_bad_start! may move)
+    function time_window()
+        start = ini.time.simulation_start # start_time should be early in the shot, when otherwise ohmic current will be wrong
+        stop = ini.general.dd.equilibrium.time[end]
+        if !ismissing(end_time)
+            stop = min(end_time, stop)
+        end
+        steps = δt_exact ? floor(Int, (stop - start) / δt) : ceil(Int, (stop - start) / δt)
+        @assert steps >= 1 "empty time window: simulation start $start s, end $stop s, δt $δt s"
+        return (; t0=start, Nt=steps, Δt=δt_exact ? steps * δt : stop - start)
     end
-    Nt = δt_exact ? floor(Int, (final_time - t0) / δt) : ceil(Int, (final_time - t0) / δt)
-    @assert Nt >= 1 "empty time window: simulation start $t0 s, end $final_time s, δt $δt s"
-    Δt = δt_exact ? Nt * δt : final_time - t0
 
-    if nbi_power_weighted_fractions
-        @assert device === :D3D "nbi_power_weighted_fractions is implemented for DIII-D only"
-        d3d_nbi_power_weighted_fractions!(ini, t0, final_time)
+    # the time window and what follows from it, redone if init_dropping_bad_start! moves the start
+    function prepare()
+        (; t0, Δt) = time_window()
+        if nbi_power_weighted_fractions
+            @assert device === :D3D "nbi_power_weighted_fractions is implemented for DIII-D only"
+            d3d_nbi_power_weighted_fractions!(ini, t0, t0 + Δt)
+        end
     end
 
     # init
-    @info "StudyPostdictive: ini.time.simulation_start = $(ini.time.simulation_start)"
-    FUSE.init!(dd, ini, act)
+    init_dropping_bad_start!(dd, ini, bad_time_slices; prepare) do
+        @info "StudyPostdictive: ini.time.simulation_start = $(ini.time.simulation_start)"
+        FUSE.init!(dd, ini, act)
+    end
+    (; t0, Nt, Δt) = time_window()
 
     # keep aside the dd with experimental data
     IMAS.fill!(dd_exp, dd)
@@ -261,7 +277,7 @@ function run_postdictive_case!(
     # Run the simulation
     try
         @info "StudyPostdictive: ActorDynamicPlasma(dd, act)"
-        FUSE.ActorDynamicPlasma(dd, act; verbose)
+        FUSE.ActorDynamicPlasma(dd, act; verbose, bad_time_slices)
     catch e
         if isa(e, InterruptException)
             rethrow(e)
@@ -299,6 +315,12 @@ function run_postdictive_case!(
 
         open(joinpath(savedir, "step_provenance.json"), "w") do io
             JSON.print(io, Dict("start" => t0, "δt" => Δt / Nt, "Nt" => Nt, "end" => t0 + Δt, "reached" => dd.global_time), 1)
+        end
+
+        if bad_time_slices !== nothing
+            open(joinpath(savedir, "bad_time_slices.json"), "w") do io
+                JSON.print(io, bad_time_slices.records, 1)
+            end
         end
 
         if save_gif

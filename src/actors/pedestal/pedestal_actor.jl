@@ -14,7 +14,7 @@
     zeff_from::Switch{Symbol} = switch_get_from(:zeff_ped)
     mode_transitions::Entry{Dict{Float64,Symbol}} = Entry{Dict{Float64,Symbol}}(
         "s",
-        "Times at which the plasma transitions to a given mode [:L_mode, :H_mode]. If missing, the L-H transition will be based on `IMAS.satisfies_h_mode_conditions(dd)`."
+        "Times at which the plasma transitions to a given mode [:L_mode, :H_mode]. If missing, the L-H transition will be based on `IMAS.satisfies_h_mode_conditions(dd)` with the `LH_power_model` power threshold."
     )
     #== actor parameters==#
     density_match::Switch{Symbol} = Switch{Symbol}([:ne_line, :ne_ped], "-", "Matching density based on ne_ped or line averaged density"; default=:ne_ped)
@@ -29,6 +29,10 @@
     tau_n::Entry{T} = Entry{T}("s", "Edge density LH transition tanh evolution time (95% of full transition)")
     density_ratio_L_over_H::Entry{T} = Entry{T}("-", "n_Lmode / n_Hmode")
     zeff_ratio_L_over_H::Entry{T} = Entry{T}("-", "zeff_Lmode / zeff_Hmode")
+    LH_power_model::Switch{Symbol} = Switch{Symbol}(
+        [:Martin2008, :DeLucca2026], "-",
+        "L-H power threshold model used when `mode_transitions` is missing: `:Martin2008` (ITPA scaling with metallic wall, isotope, and ∇B drift corrections) or `:DeLucca2026` (first-principles scaling of arXiv:2605.00624, with density minimum)";
+        default=IMAS.default_L_to_H_model)
     #== nn_predictor model and input sources ==#
     nn_model::Switch{Symbol} = Switch{Symbol}(
         [:fuse29, :fuse_efit], "-",
@@ -187,12 +191,12 @@ function _step(actor::ActorPedestal{D,P}) where {D<:Real,P<:Real}
         @info "t = $(dd.global_time) s | $(par.nn_model): hmode_prob = $(round(nnp.hmode_prob; digits=3)) -> $(nnp.is_h_mode ? "H" : "L")-mode, ne(ρ=$(nnp.rho_ref)) = $(round(nnp.ne; digits=3))e19 m⁻³, ticks = $(nnp.n_ticks)"
         # Hysteretic gate decided in pedestal_nn_advance! (enter > nn_hmode_enter, exit < nn_hmode_exit)
         mode = nnp.is_h_mode ? :H_mode : :L_mode
-    elseif IMAS.satisfies_h_mode_conditions(dd; threshold_multiplier=1.2)
+    elseif IMAS.satisfies_h_mode_conditions(dd; threshold_multiplier=1.2, model=par.LH_power_model)
         mode = :H_mode
-    elseif !IMAS.satisfies_h_mode_conditions(dd; threshold_multiplier=0.8)
+    elseif !IMAS.satisfies_h_mode_conditions(dd; threshold_multiplier=0.8, model=par.LH_power_model)
         mode = :L_mode
     elseif isempty(actor.state)
-        if IMAS.satisfies_h_mode_conditions(dd)
+        if IMAS.satisfies_h_mode_conditions(dd; model=par.LH_power_model)
             mode = :H_mode
         else
             mode = :L_mode
@@ -301,10 +305,13 @@ function _step(actor::ActorPedestal{D,P}) where {D<:Real,P<:Real}
             ω_edge_linear = (1.0 .- rho) * dωdr_nml
             ω_core[i_nml+1:end] = ω_edge_linear[i_nml+1:end]
             ω_core[1:i_nml] = ω_core[1:i_nml] .- ω_core[i_nml] .+ ω_edge_linear[i_nml]
-            for ion in cp1d.ion
-                ion.rotation_frequency_tor = ω_core
+            # ω_core is the rotation of the first ion: the ExB rotation follows from it,
+            # and the rotation of the other ions from the ExB rotation, by radial force balance
+            cp1d.ion[1].rotation_frequency_tor = ω_core
+            IMAS.ωtor2sonic!(cp1d; ind=1)
+            for ion in cp1d.ion[2:end]
+                IMAS.sonic2ωtor!(cp1d, ion)
             end
-            IMAS.ωtor2sonic!(cp1d)
 
         elseif par.rotation_model == :replay
             # Edge from replay, core from simulation (opposite of FluxMatcher)

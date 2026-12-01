@@ -1,6 +1,6 @@
 name = "FUSE"
 uuid = "e64856f0-3bb8-4376-b4b7-c03396503992"
-version = "1.2.1"
+version = "1.2.2"
 authors = ["Orso Meneghini <orso82@gmail.com>"]
 
 [deps]
