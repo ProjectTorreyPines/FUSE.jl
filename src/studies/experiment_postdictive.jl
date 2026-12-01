@@ -31,7 +31,7 @@ Base.@kwdef mutable struct FUSEparameters__ParametersStudyPostdictive{T<:Real} <
     δt::Entry{Float64} = Entry{Float64}("s", "Macro time step of ActorDynamicPlasma (with δt_exact = false, the largest step ≤ δt that ends at end_time)"; default=0.05, check=x -> @assert x > 0 "δt must be > 0")
     δt_exact::Entry{Bool} = Entry{Bool}("-", "true: steps of exactly δt (Nt = floor(Δt / δt)), ending up to one step before end_time; false: Nt = ceil(Δt / δt) steps that end at end_time"; default=false)
     qed_δt::Entry{Float64} = Entry{Float64}("s", "ActorQED internal time step (sets ActorQED.Nt per macro step; missing: ActorQED.Nt as is)"; default=missing, check=x -> @assert x > 0 "qed_δt must be > 0")
-    qmin_desired::Entry{Float64} = Entry{Float64}("-", "ActorQED and ActorSawteethSource qmin_desired"; default=1.0, check=x -> @assert x >= 0 "qmin_desired must be >= 0")
+    qmin_desired::Entry{Float64} = Entry{Float64}("-", "ActorQED and ActorSawteethSource qmin_desired (ActorDynamicPlasma sets ActorQED.qmin_desired to 1.0 if ≤ 0 with evolve_sawteeth and to 0.0 without, and passes it to ActorSawteethSource)"; default=1.0, check=x -> @assert x >= 0 "qmin_desired must be >= 0")
     sawteeth_period::Entry{Float64} = Entry{Float64}("s", "ActorSawteethSource.period: keep flattening this long after the last sawtooth"; default=0.25)
     # DIII-D IDA-lite kinetic profiles
     ida_lite_dir::Entry{String} = Entry{String}("-", "Directory of IDA_<shot>_.cdf files replayed instead of the profile fit where they cover (missing: off)"; default=missing)
@@ -148,7 +148,10 @@ function run_postdictive_case!(
 
     # Get case parameters
     @info "StudyPostdictive: case_parameters($(repr(device)), $shot; $(repr(kw_case_parameters))...)"
-    ini, act = FUSE.case_parameters(device, shot; kw_case_parameters...)
+    # DIII-D: the source tree of each equilibrium slice (case_parameters' EFIT_fallback_tree)
+    efit_provenance = device === :D3D ? Dict{String,Any}() : nothing
+    kw_case = efit_provenance === nothing ? kw_case_parameters : merge(kw_case_parameters, Dict{Symbol,Any}(:efit_provenance => efit_provenance))
+    ini, act = FUSE.case_parameters(device, shot; kw_case...)
     if !ismissing(start_time)
         ini.time.simulation_start = start_time
     end
@@ -235,7 +238,7 @@ function run_postdictive_case!(
     act.ActorDynamicPlasma.Nt = Nt
     act.ActorDynamicPlasma.Δt = Δt
     if !ismissing(qed_δt)
-        act.ActorQED.Nt = round(Int, Δt / Nt / qed_δt)
+        act.ActorQED.Nt = max(1, round(Int, Δt / Nt / qed_δt))
     end
 
     # choose what to evolve
@@ -309,6 +312,12 @@ function run_postdictive_case!(
         @info "StudyPostdictive: save dd_benchmark.json"
         IMAS.imas2json(bnch.dd, joinpath(savedir, "dd_benchmark.json"))
 
+        if efit_provenance !== nothing
+            open(joinpath(savedir, "efit_provenance.json"), "w") do io
+                JSON.print(io, merge(efit_provenance, Dict("checks" => OrderedCollections.OrderedDict(efit_provenance["checks"]))), 1)
+            end
+        end
+
         if ida !== nothing
             open(joinpath(savedir, "ida_provenance.json"), "w") do io
                 JSON.print(io, ida_lite_provenance(ida), 1)
@@ -326,7 +335,7 @@ function run_postdictive_case!(
         end
     end
 
-    return (; act, t0, Δt, Nt, ida)
+    return (; act, t0, Δt, Nt, efit_provenance, ida)
 end
 
 function animated_plasma_overview(dd::IMAS.DD, dir::AbstractString, dd1::Union{IMAS.dd,Nothing}=nothing; aggregate_hcd::Bool=true, fps::Int=12)
