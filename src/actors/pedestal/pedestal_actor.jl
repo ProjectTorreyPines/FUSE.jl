@@ -305,10 +305,13 @@ function _step(actor::ActorPedestal{D,P}) where {D<:Real,P<:Real}
             ω_edge_linear = (1.0 .- rho) * dωdr_nml
             ω_core[i_nml+1:end] = ω_edge_linear[i_nml+1:end]
             ω_core[1:i_nml] = ω_core[1:i_nml] .- ω_core[i_nml] .+ ω_edge_linear[i_nml]
-            for ion in cp1d.ion
-                ion.rotation_frequency_tor = ω_core
+            # ω_core is the rotation of the first ion: the ExB rotation follows from it,
+            # and the rotation of the other ions from the ExB rotation, by radial force balance
+            cp1d.ion[1].rotation_frequency_tor = ω_core
+            IMAS.ωtor2sonic!(cp1d; ind=1)
+            for ion in cp1d.ion[2:end]
+                IMAS.sonic2ωtor!(cp1d, ion)
             end
-            IMAS.ωtor2sonic!(cp1d)
 
         elseif par.rotation_model == :replay
             # Edge from replay, core from simulation (opposite of FluxMatcher)

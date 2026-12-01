@@ -266,9 +266,13 @@ function _step(actor::ActorFitProfiles{D,P}) where {D<:Real,P<:Real}
         cp1d = dd.core_profiles.profiles_1d[k]
         data = itp_ωtor(rho_tor_norm12, range(time0, time0, length(rho_tor_norm12)); method=m_ωtor)
         ωtor = IMAS.fit1d(rho_tor_norm12, data, rho_tor_norm; smooth1, smooth2).fit
+        # the charge exchange rotation is that of the measured impurity (the same ion as the impurity density above);
+        # the ExB rotation and the rotation of the other ions follow from it by radial force balance
         for ion in cp1d.ion
-            ion.rotation_frequency_tor = ωtor
+            IMAS.unfreeze!(ion, :rotation_frequency_tor)
         end
+        IMAS.unfreeze!(cp1d, :rotation_frequency_tor_sonic)
+        cp1d.ion[2].rotation_frequency_tor = ωtor
     end
 
     # restore the original raw data [still compensated for interferometer!]
