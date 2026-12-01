@@ -33,7 +33,7 @@ Base.@kwdef mutable struct FUSEparameters__ParametersStudyPostdictive{T<:Real} <
     qed_δt::Entry{Float64} = Entry{Float64}("s", "ActorQED internal time step (sets ActorQED.Nt per macro step; missing: ActorQED.Nt as is)"; default=missing, check=x -> @assert x > 0 "qed_δt must be > 0")
     qmin_desired::Entry{Float64} = Entry{Float64}("-", "ActorQED and ActorSawteethSource qmin_desired (ActorDynamicPlasma sets ActorQED.qmin_desired to 1.0 if ≤ 0 with evolve_sawteeth and to 0.0 without, and passes it to ActorSawteethSource)"; default=1.0, check=x -> @assert x >= 0 "qmin_desired must be >= 0")
     sawteeth_period::Entry{Float64} = Entry{Float64}("s", "ActorSawteethSource.period: keep flattening this long after the last sawtooth"; default=0.25)
-    nbi_power_weighted_fractions::Entry{Bool} = Entry{Bool}("-", "DIII-D: beam component fractions power-weighted over the simulated window (false: per-component maximum over the shot)"; default=false)
+    nbi_power_weighted_fractions::Entry{Bool} = Entry{Bool}("-", "DIII-D: beam component fractions power-weighted over the simulated window (false: per-component maximum over the shot; other devices: ignored)"; default=true)
     drop_bad_time_slices::Entry{Bool} =
         Entry{Bool}("-", "Drop the experimental time slices that cannot be used, and survive a single failed step of the run, instead of failing the shot " *
                          "(the case must support `bad_time_slices`, e.g. :D3D); what was dropped and why goes to bad_time_slices.json"; default=false)
@@ -126,7 +126,7 @@ function run_postdictive_case!(
     qed_δt::Union{Float64,Missing}=missing,
     qmin_desired::Float64=1.0,
     sawteeth_period::Float64=0.25,
-    nbi_power_weighted_fractions::Bool=false,
+    nbi_power_weighted_fractions::Bool=true,
     act_overrides::Union{Nothing,ParametersAllActors}=nothing,
     drop_bad_time_slices::Bool=false,
     kw_case_parameters::Dict{Symbol,Any}
@@ -166,8 +166,7 @@ function run_postdictive_case!(
     # the time window and what follows from it, redone if init_dropping_bad_start! moves the start
     function prepare()
         (; t0, Δt) = time_window()
-        if nbi_power_weighted_fractions
-            @assert device === :D3D "nbi_power_weighted_fractions is implemented for DIII-D only"
+        if nbi_power_weighted_fractions && device === :D3D
             d3d_nbi_power_weighted_fractions!(ini, t0, t0 + Δt)
         end
     end
