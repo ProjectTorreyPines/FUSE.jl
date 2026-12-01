@@ -25,6 +25,7 @@ else
     include("runtests_qed_sawtooth_crash.jl")
     include("runtests_simplenb_axis_regularization.jl")
     include("runtests_simplenb_power_fractions.jl")
+    include("runtests_pedestal_lh_power_model.jl")
 
     include("runtests_cases.jl")
 
