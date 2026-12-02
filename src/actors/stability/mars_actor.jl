@@ -4,7 +4,8 @@ using MARS: MARSnamelist, MarsOverrides, MarsModeStructure, MarsOutputs,
     apply_overrides!, write_MARS_namelist, write_profile_IN,
     read_MARS_eigenfunction, fix_axis_regularity!, read_MARS_geometry, mars_flux_surface_RZ,
     parse_MARS_results, check_MARS_convergence, check_MARS_finished, julia_grep,
-    read_OUTVMAR, read_OUTRMAR_header, coil_feed_params, fit_coil_surface
+    read_OUTVMAR, read_OUTRMAR_header, coil_feed_params, fit_coil_surface,
+    calculate_MARS_coil_current
 
 const μ_0 = 4pi * 1E-7
 
@@ -1163,7 +1164,7 @@ function configure_coil_current!(mars_namelist, dd::IMAS.DD, par)
 
     amp = map(1:ncoil) do k
         g = isempty(geom) ? (; phi_centres=nothing, dphi=nothing, turns=1.0) : geom[k]
-        MARS.calculate_MARS_coil_current(par.coil_current, R0, B0; n=n_tor, g.phi_centres, g.dphi, pattern, g.turns)
+        calculate_MARS_coil_current(par.coil_current, R0, B0; n=n_tor, g.phi_centres, g.dphi, pattern, g.turns)
     end
     fb.FEEDI = amp .* cis.(deg2rad.(phases))
     @info "Coil current: $(par.coil_current) A -> FEEDI" FEEDI = round.(fb.FEEDI; sigdigits=5) n_tor turns = isempty(geom) ? 1.0 : [g.turns for g in geom] dphi_deg = isempty(geom) ? missing : round.(rad2deg.([g.dphi for g in geom]); digits=2)
