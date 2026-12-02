@@ -138,8 +138,10 @@ function _step(actor::ActorFitProfiles{D,P}) where {D<:Real,P<:Real}
             push!(chρs, ρ)
             push!(nes, data)
         end
+        # the times the calibration uses get names of their own: reassigning the arrays above would box them in `cost`
+        usable = fill(true, length(interferometer_calibration_times))
         if actor.bad_time_slices !== nothing
-            usable = map(eachindex(interferometer_calibration_times)) do kt
+            map!(usable, eachindex(interferometer_calibration_times)) do kt
                 eqt = dd.equilibrium.time_slice[interferometer_calibration_times[kt]]
                 index = sortperm(chρs[kt])
                 try
@@ -152,28 +154,28 @@ function _step(actor::ActorFitProfiles{D,P}) where {D<:Real,P<:Real}
                     return false
                 end
             end
-            interferometer_calibration_times, nes, chρs = interferometer_calibration_times[usable], nes[usable], chρs[usable]
-            experiments = [experiment[usable] for experiment in experiments]
         end
+        calibration_times, calibration_nes, calibration_chρs = interferometer_calibration_times[usable], nes[usable], chρs[usable]
+        calibration_experiments = [experiment[usable] for experiment in experiments]
 
         # optimization scales density for groups of thomson scattering channels
         function cost(scales0)
             scales = 1.0 .+ scales0
-            data = deepcopy(nes)
+            data = deepcopy(calibration_nes)
             c_simulated = Float64[]
             c_continuity = Float64[]
-            for (kt, time0) in enumerate(interferometer_calibration_times)
+            for (kt, time0) in enumerate(calibration_times)
                 for (kch, subsystem) in enumerate(keys(ts_subsystems_mapper))
                     data[kt][ts_subsystems_mapper[subsystem]] .*= scales[kch]
                 end
                 eqt = dd.equilibrium.time_slice[time0]
-                index = sortperm(chρs[kt])
+                index = sortperm(calibration_chρs[kt])
 
                 # synthetic line average density from Thomson should match measured one from interferometer
                 for (kch, ch) in enumerate(dd.interferometer.channel)
-                    density_thermal = IMAS.line_average(eqt, data[kt][index], chρs[kt][index], ch.line_of_sight; n_points)
+                    density_thermal = IMAS.line_average(eqt, data[kt][index], calibration_chρs[kt][index], ch.line_of_sight; n_points)
                     simulation = density_thermal.line_average
-                    push!(c_simulated, norm((experiments[kch][kt] .- simulation) ./ experiments[kch][kt]))
+                    push!(c_simulated, norm((calibration_experiments[kch][kt] .- simulation) ./ calibration_experiments[kch][kt]))
                 end
 
                 # profiles continuity: we want to minimize jumps in the profile
