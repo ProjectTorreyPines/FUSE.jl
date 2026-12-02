@@ -15,8 +15,9 @@ Base.@kwdef mutable struct FUSEparameters__ActorLocking{T<:Real} <: ParametersAc
     m_pol::Entry{Int} = Entry{Int}("-", "Poloidal mode number"; default=2)
     n_tor::Entry{Int} = Entry{Int}("-", "Toroidal mode number"; default=1)
     grid_size::Entry{Int} = Entry{Int}("-", "Number of grid points along each control axis"; default=100)
-    t_final::Entry{Float64} = Entry{Float64}("-", "Final integration time in units of time_scale"; default=100.0)
-    time_steps::Entry{Int} = Entry{Int}("-", "Number of time steps for the ODE integration"; default=200)
+    # t_final and time_steps are integration controls, not top-level user physics, and
+    # live only in ODEparams as of ModeLocking 0.4 — set them via
+    # ActorLocking(dd, par; ode_params=(t_final=..., time_steps=...)).
     overwrite_params::Entry{Bool} = Entry{Bool}("-", "Pin geometry, mu and inertia to the PoP2024 values"; default=false)
     control_type::Switch{Symbol} = Switch{Symbol}([:EF, :LinStab, :NLsaturation], "-",
         "Quantity swept as Control2: error field, stability index, or nonlinear saturation"; default=:EF)
@@ -106,14 +107,9 @@ mutable struct ActorLocking{D,P} <: SingleAbstractActor{D,P}
             error("ode_params must be nothing, ODEparams, or NamedTuple")
         end
 
-        # The scan bounds moved to par. ODEparams still declares them (ModeLocking's
-        # struct, which never reads them), so setting them through ode_params now does
-        # nothing — say so rather than silently sweeping a different range.
-        let d = ODEparams()
-            stale = [f for f in (:Control1_min, :Control1_max, :Control2_min, :Control2_max)
-                     if getfield(ode, f) != getfield(d, f)]
-            isempty(stale) || @warn "ode_params $(join(stale, ", ")) $(length(stale) == 1 ? "is" : "are") ignored — the scan bounds are par.Control1_min/max and par.Control2_min/max, currently [$(par.Control1_min), $(par.Control1_max)] and [$(par.Control2_min), $(par.Control2_max)]"
-        end
+        # ModeLocking >= 0.4 no longer declares Control1_min/max, Control2_min/max or
+        # res_wall, so passing them through ode_params is a MethodError at construction
+        # rather than a silently ignored value. The scan bounds live only in par.
 
         return new{D,P}(dd, par, ode, nothing, nn_params, nothing, nothing)
     end
@@ -879,7 +875,7 @@ function solve_one_case(par, ode_params::ODEparams, application::String;
     # par.source_torque is gone, so require C1 rather than pass a meaningless number.
     C1 === nothing && error("solve_one_case requires C1 — par.source_torque no longer exists as a fallback")
     sol, norm_t = ModeLocking.simulate_one_case(ode_params, application, par.n_tor, par.EF_phase, par.control_type,
-                                                  NaN, par.t_final, par.time_steps; C1, C2, par.verbose)
+                                                  NaN; C1, C2, par.verbose)
 
     # Time-dependent figures: TM (ψ_tN), RWM (ψ_wN, RP-RW only), and Ω_tN vs time
     fig = ModeLocking.plot_time_traces(norm_t, sol.t; t0=par.time_scale)
@@ -911,7 +907,7 @@ Returns a `LockingResults` with `prob = nothing` — callers fill that in
 function _solve_grid_and_classify(actor::ActorLocking, application::String)
     par = actor.par
     return ModeLocking.solve_and_classify(actor.ode_params, application, par.n_tor, par.EF_phase, par.control_type,
-                                           par.t_final, par.time_steps, par.NL_saturation, par.grid_size; par.verbose)
+                                           par.NL_saturation, par.grid_size; par.verbose)
 end
 
 
@@ -1410,6 +1406,12 @@ field and a swept one land in identical units.  `ModeLocking.resolve_control`
 reads `ode_params.error_field` expecting this normalization, which is why the
 field cannot simply hold Tesla.
 
+The normalization itself lives in `ModeLocking.set_error_field!` as of 0.4, next
+to the `resolve_control` that depends on it; this wrapper only supplies `par`'s
+values and enforces that a fixed error field was given at all.  `error_field` is
+a derived field there (default `NaN`), so there is no user-settable value left to
+warn about.
+
 The value is *assigned* from `par`, never accumulated onto whatever the field
 already held, so calling this repeatedly is a no-op — the compounding that made
 error_field drift by ~1000× is impossible by construction.
@@ -1425,18 +1427,8 @@ function _normalize_error_field!(ode_params::ODEparams, par)
               "n=1 background error field in T that supplies ε while Control2 sweeps " *
               "$(par.control_type == :LinStab ? "Δ_RW" : "α"); set it explicitly, e.g. error_field=1e-3")
     end
-    norm = ode_params.control_surf / par.mag_perturbation_amplitude / Float64(par.m_pol)
-    want = par.error_field * norm
-    # ODEparams' own default is not normalized; anything else means the caller set it
-    # via ode_params, which par.error_field now overrides
-    had = ode_params.error_field
-    if had != ODEparams().error_field && !isapprox(had, want; rtol=1e-8)
-        @warn @sprintf(
-            "ode_params.error_field=%.4g is ignored — par.error_field=%.4g T is authoritative (→ %.4g dimensionless)",
-            had, par.error_field, want)
-    end
-    ode_params.error_field = want
-    return ode_params
+    return ModeLocking.set_error_field!(ode_params, par.error_field;
+                                        b0=par.mag_perturbation_amplitude, m_pol=par.m_pol)
 end
 
 """
