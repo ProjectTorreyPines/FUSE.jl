@@ -369,6 +369,251 @@ function _finalize(actor::ActorMars)
 end
 
 
+function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
+
+    chease_exec = par.chease_exec
+    @assert chease_namelist !== nothing "CHEASE namelist not initialized"
+
+    # CFBAL rescales pressure gradient/edge pressure in the EXPEQ.OUT this run writes out
+    # (chease.f RPPF/PREDGE *= CFBAL at output time) — applies regardless of clean/restart.
+    setfield!(chease_namelist, :CFBAL, par.beta_fac)
+
+    if par.restart_equilibrium
+        if isfile("EXPEQ.OUT")
+            @info "Restarting CHEASE from existing equilibrium files."
+            # Implement logic to copy existing equilibrium files to current directory
+            @info "Replacing EXPEQ with EXPEQ.OUT from previous run for the restart."
+            cp("EXPEQ.OUT", "EXPEQ"; force=true)
+            # EXPEQ.OUT is in normalized CHEASE units; re-apply the SAME B0/R0 normalization
+            # as the original equilibrium (from dd) so the restart does not fall back to the
+            # CHEASE defaults (R0EXP=3.0, B0EXP=1.5) and silently rescale the equilibrium.
+            B0, R0 = chease_normalization(dd)
+            setfield!(chease_namelist, :B0EXP, B0)
+            setfield!(chease_namelist, :R0EXP, R0)
+        else
+            error("Invalid CHEASE run configuration: there is NO EXPEQ.OUT to restart from. Do a CLEAN restart)")
+        end
+    else
+        @info "Clean CHEASE run from dd."
+        # extract B0 and R0 for CHEASE normalization and overwrite namelist entries
+        B0, R0 = write_EXPEQ_file(dd, par; plt)
+        setfield!(chease_namelist, :B0EXP, B0)
+        setfield!(chease_namelist, :R0EXP, R0)
+    end
+   
+    # Equilibrium rescaling (NCSCAL), owned by par.current_scaling — see its docstring and
+    # CHEASE manual §3.6 ("How to perform pressure scan?"). For :fixed_ip, CURRT is CHEASE's
+    # dimensionless total current and must be derived from dd's Ip; leaving it at the
+    # CHEASEnamelist default (0.3) would silently rescale the equilibrium to an unrelated
+    # current, which is precisely the setting a beta scan relies on to hold Ip.
+    if par.current_scaling == :fixed_ip
+        Ip = dd.equilibrium.time_slice[].global_quantities.ip
+        CURRT = abs(Ip / (R0 * B0 / μ_0))   # same normalization CHEASE.jl's own writer uses
+        setfield!(chease_namelist, :NCSCAL, 2)
+        setfield!(chease_namelist, :CURRT, CURRT)
+        @info "current_scaling=:fixed_ip — holding Ip=$(round(Ip/1e6; digits=4)) MA (NCSCAL=2, CURRT=$(round(CURRT; digits=6)))"
+    elseif par.current_scaling == :fixed_q
+        setfield!(chease_namelist, :NCSCAL, 1)
+        @info "current_scaling=:fixed_q — holding q=$(chease_namelist.QSPEC) at s=$(chease_namelist.CSSPEC) (NCSCAL=1); Ip will float"
+    elseif par.current_scaling == :none
+        setfield!(chease_namelist, :NCSCAL, 4)
+        @info "current_scaling=:none — no equilibrium rescaling (NCSCAL=4); neither Ip nor q is held"
+    else
+        error("Unknown current_scaling: $(par.current_scaling)")
+    end
+
+    # NVEXP selects the vacuum radial mesh. NVEXP=8 builds an exponential mesh anchored on the
+    # FIRST WALL radius RW(2), so chease.f:4447 gates it on `NV.GT.4 .AND. NWBPS.GT.2` — with
+    # num_surfaces=1 there is no wall, no branch matches, and CHEASE aborts with
+    # `STOP 'INVALID NVEXP OR NV'` (chease.f:4696). Fall back to 1 (equidistant mesh with
+    # wall-position matching), which has no such requirement.
+    # Valid NVEXP per chease.f: 0,1,2,3,4,5,6,8,10,20,50,60,80,800 — anything else STOPs.
+    # Avoid 4: it Newton-iterates for the mesh ratio and can die with `STOP 'NO_CONV'` or
+    # `STOP 'NVEXP=4 REXT'`. 1,2,3,5,6 are safe here.
+    # A coil surface counts here: it is a bounding surface for CHEASE, though never a wall for MARS.
+    if par.num_surfaces + (par.feedback != :none) == 1 && chease_namelist.NVEXP == 8
+        @info "num_surfaces=1 leaves no wall for NVEXP=8 to anchor on (CHEASE would abort) — overriding NVEXP=1"
+        NVEXP = 1
+        setfield!(chease_namelist, :NVEXP, NVEXP)
+    end
+
+    # Write CHEASE namelist file
+    CHEASE.write_CHEASEnamelist(chease_namelist, "datain")
+
+    # Clean up any stale CHEASE output files
+    for f in readdir(pwd())
+        if startswith(f, "OUT") && occursin("MAR", f)
+            @info "Checking deleting: $f" 
+            rm(f; force=true)
+        end
+    end
+
+    # Execute CHEASE
+    @assert isfile("datain") "CHEASE input file datain not found"
+    @info "Executing CHEASE from $chease_exec"
+    isfile(chease_exec) || error("CHEASE executable not found: $chease_exec")
+
+    # One shared handle for stdout and stderr: passing the same file NAME to both opens it twice
+    # with independent offsets, and stderr then overwrites the start of the stdout log.
+    ok = open("log_chease", "w") do log
+        success(pipeline(`$(chease_exec)`, stdin="datain", stdout=log, stderr=log))
+    end
+    ok || error("CHEASE failed — see log_chease")
+    # Stale OUT*MAR were removed above and CHEASE opens them STATUS='NEW', so they exist only if
+    # this run got that far; a CHEASE that dies part-way still leaves most of log_chease behind.
+    isfile("OUTRMAR") && isfile("OUTVMAR") || error("CHEASE did not produce OUTRMAR/OUTVMAR — see log_chease")
+
+    # basic checks on CHEASE output. Key names below match CHEASE's own log labels
+    keys = ["GEXP", "Q_ZERO", "Q AT 95% FLUX SURFACE", "Q_EDGE", "TOTAL CURRENT"]
+    info = julia_grep(keys, "log_chease"; extract_values=true)
+    @info "CHEASE equilibrium summary" βN = get(info, "GEXP", missing) Ip_A = get(info, "TOTAL CURRENT", missing) q0 = get(info, "Q_ZERO", missing) q95 = get(info, "Q AT 95% FLUX SURFACE", missing) q_edge = get(info, "Q_EDGE", missing)
+
+    return nothing
+end
+
+
+function run_MARS(dd::IMAS.DD, par, mars_namelist)
+
+    # Coils first: the feedback surface's mesh index (IFEED) must be known to keep it out of IWALL.
+    ifeed = configure_feedback!(mars_namelist, dd, par)
+
+    # Resistive-wall settings (NWALL/IWALL/TAUW) are derived from par.wall_type and the
+    # CHEASE-computed wall position, never left at struct defaults.
+    configure_wall!(mars_namelist, par; ifeed)
+
+    # Coordinate system, owned by par.mars_coord. NCONVCS=1 makes MARS rebuild its mesh on
+    # the geometric (polar) angle θ = atan2(Z-Z_axis, R-R_axis) right after reading OUT*MAR
+    # (GEOMCS_PLASMA/GEOMCS_VACUUM, marsq.f:1595/1812), so every metric element is continuous
+    # across the plasma-vacuum interface (newrun.inc:449). NCONVCS=0 keeps CHEASE's own
+    # poloidal angle (set by NER/NEGP). This changes the angle the XPLASMA/BPLASMA harmonics
+    # are expanded in; see mars_grid_type.
+    # newrun.inc:444: NCONVB1=1 computes PANGLE on the PEST mesh and requires NCONVCS=0, so the
+    # override has to happen before NCONVCS is written from par.mars_coord below.
+    if mars_namelist.NUMERIC.NCONVB1 == 1 && par.mars_coord == :transfer
+        @info("NCONVB1=1 (PANGLE computation) requires NCONVCS=0 (newrun.inc:444), but " *
+              "mars_coord=:transfer sets NCONVCS=1 — overriding mars_coord to :normal")
+        par.mars_coord = :normal
+    end
+    setfield!(mars_namelist.NUMERIC, :NCONVCS, mars_nconvcs(par.mars_coord))
+
+    # Initial eigenvalue guess, owned by par.growth_rate_guess as [Re, Im] (a single element is a real guess)
+    mars_namelist.BASIC.TALPHA1 = complex(par.growth_rate_guess...)
+
+    # Run REORBIT: NREORBIT is driven entirely by par.num_orbits. It must be set BEFORE RUN.IN is
+    # written below: the file is what MARS reads, and nprocs (further down) is derived from the same par.
+    setfield!(mars_namelist.REORBIT, :NREORBIT, par.num_orbits)
+
+    # Write final MARS namelist into run directory for MARS execution
+    write_MARS_namelist(mars_namelist, "RUN.IN")
+
+    # Determine which profiles to pull from dd, i.e. experiment
+    write_exp_profiles(dd, mars_namelist)
+
+    # REORBIT opens its per-particle files and the per-rank MPI logs with POSITION='APPEND'
+    # (reorbit.f:361, mpienv.f:140) and never removes them, so a rerun in the same directory would
+    # append to the old ones. Only .OUT: RE_LOSS.IN is an INPUT (initial conditions, reorbit.f:3414).
+    foreach(rm, filter(f -> occursin(r"^(RE_TRACE|RE_LOSS|LOG_MPI)\d*\.OUT$", f), readdir()))
+
+    # Execute MARS
+    mars_exec = par.mars_exec
+    @assert isfile("RUN.IN") "MARS input file RUN.IN not found"
+    isfile(mars_exec) || error("MARS executable not found: $mars_exec")
+
+    # MARS itself is serial; REORBIT particle tracing (reorbit.f) is the only part that needs MPI.
+    # MARS enters MPI mode only for NREORBIT>1 (mpienv.f: ISMPIRUN=2), so num_orbits<=1 is a SERIAL
+    # run: launching ranks anyway makes every rank run the whole solve into the same directory.
+    # In MPI mode rank 0 is the master and the other ranks are workers it feeds orbits to
+    # dynamically (reorbit.f's RE_TRACING task farm), so any worker count >= 1 works and orbits
+    # simply queue; only MORE ranks than num_orbits+1 is a problem (the extras block forever).
+    # Locally the rank count is capped at the logical core count, so a large num_orbits queues
+    # instead of launching hundreds of ranks; in batch mode the allocation sets the limit.
+    nprocs = par.num_orbits > 1 ? par.num_orbits + 1 : 1
+    par.run_mode == :local && (nprocs = min(nprocs, Sys.CPU_THREADS))
+
+    if par.run_mode == :batch
+        @info "Submitting MARS job to batch system with command: $(par.batch_submit_cmd) and script: mars_job.sh"
+        ok = run_batch_mars(mars_exec, par, nprocs)
+    elseif par.run_mode == :local
+        # Open MPI refuses more ranks than physical cores ("not enough slots") unless told to oversubscribe
+        mpi_flags = nprocs > 1 && occursin("Open MPI", read(`$(par.mpirun_exec) --version`, String)) ? ["--oversubscribe"] : String[]
+        run_cmd = nprocs > 1 ? `time $(par.mpirun_exec) $mpi_flags -n $nprocs $(mars_exec)` : `time $(mars_exec)`
+        @info "Running MARS interactively with command: $run_cmd"
+        # one shared handle for stdout and stderr (see run_CHEASE)
+        ok = open("log_mars", "w") do log
+            success(pipeline(run_cmd, stdout=log, stderr=log))
+        end
+    else
+        error("Unknown run mode: $(par.run_mode). Supported modes are :local and :batch.")
+    end
+
+
+    ok || error("MARS failed — see log_mars")
+
+    # MARS signals failure through its STOP line, not the exit status, and leaves the previous
+    # run's *.OUT in place when it aborts — check before reading anything back.
+    check_MARS_finished("log_mars")
+    # A namelist MARS cannot read is reported, then MARS still ends with STOP NORMAL (marsq.f:4157)
+    any(contains("ERROR AT NAMELIST READ"), eachline("log_mars")) && error("MARS could not read RUN.IN — see log_mars")
+
+    # Display growth rate and iteration count. A linear response run (NCASE=2, e.g. the
+    # INCFEED=4/8 coil runs) has no eigenvalue and writes an EMPTY RESULT.OUT; that is normal,
+    # so record the run without eigenvalue scalars rather than failing.
+    if filesize("RESULT.OUT") == 0
+        @info "RESULT.OUT is empty (no eigenvalue — expected for a NCASE=$(mars_namelist.BASIC.NCASE) " *
+              "response run); dd.mhd_linear will get the mode structure but no growth rate/frequency."
+        iter, growth, freq = -1, NaN, NaN
+    else
+        iter, growth, freq = parse_MARS_results("RESULT.OUT")
+        @info "MARS iterations = $iter"
+        @info "Growth rate = $growth"
+        @info "Frequency = $freq"
+    end
+    check_MARS_convergence("log_mars")
+
+    # Collect results for storage into dd.mhd_linear (see _finalize).
+    # growth/freq are Re(γ)·τ_A and Im(γ)·τ_A, normalized to the Alfvén time.
+    n_tor = round(Int, mars_namelist.BASIC.RNTOR)
+    ideal = iszero(mars_namelist.BASIC.ETA)
+
+    # Mode structure (eigenfunction): needs the displacement harmonics (XPLASMA.OUT)
+    # and the radial grid s (RMZM_F.OUT, written by MARS on the first parameter pass).
+    mode = nothing
+    if isfile("XPLASMA.OUT") && isfile("RMZM_F.OUT")
+        m_pol, xi1, xi2, xi3 = read_MARS_eigenfunction("XPLASMA.OUT")
+        # XPLASMA.OUT zeroes its first radial row for every harmonic, but ξ¹ ∝ s^(|m|-1) means
+        # |m|=1 is finite on axis — see fix_axis_regularity! for the evidence and provenance.
+        fixed_m = fix_axis_regularity!(m_pol, xi1)
+        if !isempty(fixed_m)
+            @warn "Corrected on-axis displacement for m=$fixed_m: XPLASMA.OUT writes 0 at s=0 for " *
+                  "all harmonics, but ξ¹ ∝ s^(|m|-1) leaves |m|=1 finite there (VPLASMA's v¹, which " *
+                  "shares the same radial structure since v=γξ, carries the non-zero value). Copied " *
+                  "the adjacent radial point into s=0, as RZplot/MacReadVPLASMA.m:41 does. " *
+                  "dd.mhd_linear therefore differs from XPLASMA.OUT in exactly these $(length(fixed_m)) point(s)."
+        end
+        s, R0EXP, RM, ZM, Ns1, s_full, B0EXP = read_MARS_geometry("RMZM_F.OUT")
+        chi, R, Z = mars_flux_surface_RZ(RM, ZM, R0EXP, Ns1)
+        v1 = v2 = v3 = nothing
+        if isfile("VPLASMA.OUT")
+            _, v1, v2, v3 = read_MARS_eigenfunction("VPLASMA.OUT")
+        end
+        # Perturbed magnetic field. BPLASMA.OUT has NO equilibrium block (unlike X/VPLASMA)
+        # and spans plasma+vacuum. MARS writes it B0EXP-normalized; scale to Tesla for dd.
+        b1 = b2 = b3 = nothing
+        if isfile("BPLASMA.OUT")
+            _, b1, b2, b3 = read_MARS_eigenfunction("BPLASMA.OUT"; has_equilibrium_block=false)
+            b1 .*= B0EXP
+            b2 .*= B0EXP
+            b3 .*= B0EXP
+        end
+        mode = MarsModeStructure(s, m_pol, xi1, xi2, xi3, v1, v2, v3, b1, b2, b3, s_full, chi, R, Z)
+    else
+        @info "XPLASMA.OUT and/or RMZM_F.OUT not found; mode structure will not be stored in dd."
+    end
+
+    return MarsOutputs(n_tor, iter, growth, freq, ideal, mode)
+end
+
+
 """
     parse_NGA(filename::AbstractString) -> (csm, p, dpdpsi, q)
 
@@ -645,109 +890,6 @@ function chease_normalization(dd::IMAS.DD)
     B0 = abs(time_slice.global_quantities.vacuum_toroidal_field.b0)
     R0 = dd.equilibrium.vacuum_toroidal_field.r0
     return B0, R0
-end
-
-
-function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
-
-    chease_exec = par.chease_exec
-    @assert chease_namelist !== nothing "CHEASE namelist not initialized"
-
-    # CFBAL rescales pressure gradient/edge pressure in the EXPEQ.OUT this run writes out
-    # (chease.f RPPF/PREDGE *= CFBAL at output time) — applies regardless of clean/restart.
-    setfield!(chease_namelist, :CFBAL, par.beta_fac)
-
-    if par.restart_equilibrium
-        if isfile("EXPEQ.OUT")
-            @info "Restarting CHEASE from existing equilibrium files."
-            # Implement logic to copy existing equilibrium files to current directory
-            @info "Replacing EXPEQ with EXPEQ.OUT from previous run for the restart."
-            cp("EXPEQ.OUT", "EXPEQ"; force=true)
-            # EXPEQ.OUT is in normalized CHEASE units; re-apply the SAME B0/R0 normalization
-            # as the original equilibrium (from dd) so the restart does not fall back to the
-            # CHEASE defaults (R0EXP=3.0, B0EXP=1.5) and silently rescale the equilibrium.
-            B0, R0 = chease_normalization(dd)
-            setfield!(chease_namelist, :B0EXP, B0)
-            setfield!(chease_namelist, :R0EXP, R0)
-        else
-            error("Invalid CHEASE run configuration: there is NO EXPEQ.OUT to restart from. Do a CLEAN restart)")
-        end
-    else
-        @info "Clean CHEASE run from dd."
-        # extract B0 and R0 for CHEASE normalization and overwrite namelist entries
-        B0, R0 = write_EXPEQ_file(dd, par; plt)
-        setfield!(chease_namelist, :B0EXP, B0)
-        setfield!(chease_namelist, :R0EXP, R0)
-    end
-   
-    # Equilibrium rescaling (NCSCAL), owned by par.current_scaling — see its docstring and
-    # CHEASE manual §3.6 ("How to perform pressure scan?"). For :fixed_ip, CURRT is CHEASE's
-    # dimensionless total current and must be derived from dd's Ip; leaving it at the
-    # CHEASEnamelist default (0.3) would silently rescale the equilibrium to an unrelated
-    # current, which is precisely the setting a beta scan relies on to hold Ip.
-    if par.current_scaling == :fixed_ip
-        Ip = dd.equilibrium.time_slice[].global_quantities.ip
-        CURRT = abs(Ip / (R0 * B0 / μ_0))   # same normalization CHEASE.jl's own writer uses
-        setfield!(chease_namelist, :NCSCAL, 2)
-        setfield!(chease_namelist, :CURRT, CURRT)
-        @info "current_scaling=:fixed_ip — holding Ip=$(round(Ip/1e6; digits=4)) MA (NCSCAL=2, CURRT=$(round(CURRT; digits=6)))"
-    elseif par.current_scaling == :fixed_q
-        setfield!(chease_namelist, :NCSCAL, 1)
-        @info "current_scaling=:fixed_q — holding q=$(chease_namelist.QSPEC) at s=$(chease_namelist.CSSPEC) (NCSCAL=1); Ip will float"
-    elseif par.current_scaling == :none
-        setfield!(chease_namelist, :NCSCAL, 4)
-        @info "current_scaling=:none — no equilibrium rescaling (NCSCAL=4); neither Ip nor q is held"
-    else
-        error("Unknown current_scaling: $(par.current_scaling)")
-    end
-
-    # NVEXP selects the vacuum radial mesh. NVEXP=8 builds an exponential mesh anchored on the
-    # FIRST WALL radius RW(2), so chease.f:4447 gates it on `NV.GT.4 .AND. NWBPS.GT.2` — with
-    # num_surfaces=1 there is no wall, no branch matches, and CHEASE aborts with
-    # `STOP 'INVALID NVEXP OR NV'` (chease.f:4696). Fall back to 1 (equidistant mesh with
-    # wall-position matching), which has no such requirement.
-    # Valid NVEXP per chease.f: 0,1,2,3,4,5,6,8,10,20,50,60,80,800 — anything else STOPs.
-    # Avoid 4: it Newton-iterates for the mesh ratio and can die with `STOP 'NO_CONV'` or
-    # `STOP 'NVEXP=4 REXT'`. 1,2,3,5,6 are safe here.
-    # A coil surface counts here: it is a bounding surface for CHEASE, though never a wall for MARS.
-    if par.num_surfaces + (par.feedback != :none) == 1 && chease_namelist.NVEXP == 8
-        @info "num_surfaces=1 leaves no wall for NVEXP=8 to anchor on (CHEASE would abort) — overriding NVEXP=1"
-        NVEXP = 1
-        setfield!(chease_namelist, :NVEXP, NVEXP)
-    end
-
-    # Write CHEASE namelist file
-    CHEASE.write_CHEASEnamelist(chease_namelist, "datain")
-
-    # Clean up any stale CHEASE output files
-    for f in readdir(pwd())
-        if startswith(f, "OUT") && occursin("MAR", f)
-            @info "Checking deleting: $f" 
-            rm(f; force=true)
-        end
-    end
-
-    # Execute CHEASE
-    @assert isfile("datain") "CHEASE input file datain not found"
-    @info "Executing CHEASE from $chease_exec"
-    isfile(chease_exec) || error("CHEASE executable not found: $chease_exec")
-
-    # One shared handle for stdout and stderr: passing the same file NAME to both opens it twice
-    # with independent offsets, and stderr then overwrites the start of the stdout log.
-    ok = open("log_chease", "w") do log
-        success(pipeline(`$(chease_exec)`, stdin="datain", stdout=log, stderr=log))
-    end
-    ok || error("CHEASE failed — see log_chease")
-    # Stale OUT*MAR were removed above and CHEASE opens them STATUS='NEW', so they exist only if
-    # this run got that far; a CHEASE that dies part-way still leaves most of log_chease behind.
-    isfile("OUTRMAR") && isfile("OUTVMAR") || error("CHEASE did not produce OUTRMAR/OUTVMAR — see log_chease")
-
-    # basic checks on CHEASE output. Key names below match CHEASE's own log labels
-    keys = ["GEXP", "Q_ZERO", "Q AT 95% FLUX SURFACE", "Q_EDGE", "TOTAL CURRENT"]
-    info = julia_grep(keys, "log_chease"; extract_values=true)
-    @info "CHEASE equilibrium summary" βN = get(info, "GEXP", missing) Ip_A = get(info, "TOTAL CURRENT", missing) q0 = get(info, "Q_ZERO", missing) q95 = get(info, "Q AT 95% FLUX SURFACE", missing) q_edge = get(info, "Q_EDGE", missing)
-
-    return nothing
 end
 
 
@@ -1079,148 +1221,6 @@ function configure_feedback!(mars_namelist, dd::IMAS.DD, par)
 
     @info "Feedback: INCFEED=$(fb.INCFEED) (feedback=:$(par.feedback)), NCOIL=$(fb.NCOIL), IFEED=$ifeed, ISENS=$(fb.ISENS)"
     return ifeed
-end
-
-
-function run_MARS(dd::IMAS.DD, par, mars_namelist)
-
-    # Coils first: the feedback surface's mesh index (IFEED) must be known to keep it out of IWALL.
-    ifeed = configure_feedback!(mars_namelist, dd, par)
-
-    # Resistive-wall settings (NWALL/IWALL/TAUW) are derived from par.wall_type and the
-    # CHEASE-computed wall position, never left at struct defaults.
-    configure_wall!(mars_namelist, par; ifeed)
-
-    # Coordinate system, owned by par.mars_coord. NCONVCS=1 makes MARS rebuild its mesh on
-    # the geometric (polar) angle θ = atan2(Z-Z_axis, R-R_axis) right after reading OUT*MAR
-    # (GEOMCS_PLASMA/GEOMCS_VACUUM, marsq.f:1595/1812), so every metric element is continuous
-    # across the plasma-vacuum interface (newrun.inc:449). NCONVCS=0 keeps CHEASE's own
-    # poloidal angle (set by NER/NEGP). This changes the angle the XPLASMA/BPLASMA harmonics
-    # are expanded in; see mars_grid_type.
-    # newrun.inc:444: NCONVB1=1 computes PANGLE on the PEST mesh and requires NCONVCS=0, so the
-    # override has to happen before NCONVCS is written from par.mars_coord below.
-    if mars_namelist.NUMERIC.NCONVB1 == 1 && par.mars_coord == :transfer
-        @info("NCONVB1=1 (PANGLE computation) requires NCONVCS=0 (newrun.inc:444), but " *
-              "mars_coord=:transfer sets NCONVCS=1 — overriding mars_coord to :normal")
-        par.mars_coord = :normal
-    end
-    setfield!(mars_namelist.NUMERIC, :NCONVCS, mars_nconvcs(par.mars_coord))
-
-    # Initial eigenvalue guess, owned by par.growth_rate_guess as [Re, Im] (a single element is a real guess)
-    mars_namelist.BASIC.TALPHA1 = complex(par.growth_rate_guess...)
-
-    # Run REORBIT: NREORBIT is driven entirely by par.num_orbits. It must be set BEFORE RUN.IN is
-    # written below: the file is what MARS reads, and nprocs (further down) is derived from the same par.
-    setfield!(mars_namelist.REORBIT, :NREORBIT, par.num_orbits)
-
-    # Write final MARS namelist into run directory for MARS execution
-    write_MARS_namelist(mars_namelist, "RUN.IN")
-
-    # Determine which profiles to pull from dd, i.e. experiment
-    write_exp_profiles(dd, mars_namelist)
-
-    # REORBIT opens its per-particle files and the per-rank MPI logs with POSITION='APPEND'
-    # (reorbit.f:361, mpienv.f:140) and never removes them, so a rerun in the same directory would
-    # append to the old ones. Only .OUT: RE_LOSS.IN is an INPUT (initial conditions, reorbit.f:3414).
-    foreach(rm, filter(f -> occursin(r"^(RE_TRACE|RE_LOSS|LOG_MPI)\d*\.OUT$", f), readdir()))
-
-    # Execute MARS
-    mars_exec = par.mars_exec
-    @assert isfile("RUN.IN") "MARS input file RUN.IN not found"
-    isfile(mars_exec) || error("MARS executable not found: $mars_exec")
-
-    # MARS itself is serial; REORBIT particle tracing (reorbit.f) is the only part that needs MPI.
-    # MARS enters MPI mode only for NREORBIT>1 (mpienv.f: ISMPIRUN=2), so num_orbits<=1 is a SERIAL
-    # run: launching ranks anyway makes every rank run the whole solve into the same directory.
-    # In MPI mode rank 0 is the master and the other ranks are workers it feeds orbits to
-    # dynamically (reorbit.f's RE_TRACING task farm), so any worker count >= 1 works and orbits
-    # simply queue; only MORE ranks than num_orbits+1 is a problem (the extras block forever).
-    # Locally the rank count is capped at the logical core count, so a large num_orbits queues
-    # instead of launching hundreds of ranks; in batch mode the allocation sets the limit.
-    nprocs = par.num_orbits > 1 ? par.num_orbits + 1 : 1
-    par.run_mode == :local && (nprocs = min(nprocs, Sys.CPU_THREADS))
-
-    if par.run_mode == :batch
-        @info "Submitting MARS job to batch system with command: $(par.batch_submit_cmd) and script: mars_job.sh"
-        ok = run_batch_mars(mars_exec, par, nprocs)
-    elseif par.run_mode == :local
-        # Open MPI refuses more ranks than physical cores ("not enough slots") unless told to oversubscribe
-        mpi_flags = nprocs > 1 && occursin("Open MPI", read(`$(par.mpirun_exec) --version`, String)) ? ["--oversubscribe"] : String[]
-        run_cmd = nprocs > 1 ? `time $(par.mpirun_exec) $mpi_flags -n $nprocs $(mars_exec)` : `time $(mars_exec)`
-        @info "Running MARS interactively with command: $run_cmd"
-        # one shared handle for stdout and stderr (see run_CHEASE)
-        ok = open("log_mars", "w") do log
-            success(pipeline(run_cmd, stdout=log, stderr=log))
-        end
-    else
-        error("Unknown run mode: $(par.run_mode). Supported modes are :local and :batch.")
-    end
-
-
-    ok || error("MARS failed — see log_mars")
-
-    # MARS signals failure through its STOP line, not the exit status, and leaves the previous
-    # run's *.OUT in place when it aborts — check before reading anything back.
-    check_MARS_finished("log_mars")
-    # A namelist MARS cannot read is reported, then MARS still ends with STOP NORMAL (marsq.f:4157)
-    any(contains("ERROR AT NAMELIST READ"), eachline("log_mars")) && error("MARS could not read RUN.IN — see log_mars")
-
-    # Display growth rate and iteration count. A linear response run (NCASE=2, e.g. the
-    # INCFEED=4/8 coil runs) has no eigenvalue and writes an EMPTY RESULT.OUT; that is normal,
-    # so record the run without eigenvalue scalars rather than failing.
-    if filesize("RESULT.OUT") == 0
-        @info "RESULT.OUT is empty (no eigenvalue — expected for a NCASE=$(mars_namelist.BASIC.NCASE) " *
-              "response run); dd.mhd_linear will get the mode structure but no growth rate/frequency."
-        iter, growth, freq = -1, NaN, NaN
-    else
-        iter, growth, freq = parse_MARS_results("RESULT.OUT")
-        @info "MARS iterations = $iter"
-        @info "Growth rate = $growth"
-        @info "Frequency = $freq"
-    end
-    check_MARS_convergence("log_mars")
-
-    # Collect results for storage into dd.mhd_linear (see _finalize).
-    # growth/freq are Re(γ)·τ_A and Im(γ)·τ_A, normalized to the Alfvén time.
-    n_tor = round(Int, mars_namelist.BASIC.RNTOR)
-    ideal = iszero(mars_namelist.BASIC.ETA)
-
-    # Mode structure (eigenfunction): needs the displacement harmonics (XPLASMA.OUT)
-    # and the radial grid s (RMZM_F.OUT, written by MARS on the first parameter pass).
-    mode = nothing
-    if isfile("XPLASMA.OUT") && isfile("RMZM_F.OUT")
-        m_pol, xi1, xi2, xi3 = read_MARS_eigenfunction("XPLASMA.OUT")
-        # XPLASMA.OUT zeroes its first radial row for every harmonic, but ξ¹ ∝ s^(|m|-1) means
-        # |m|=1 is finite on axis — see fix_axis_regularity! for the evidence and provenance.
-        fixed_m = fix_axis_regularity!(m_pol, xi1)
-        if !isempty(fixed_m)
-            @warn "Corrected on-axis displacement for m=$fixed_m: XPLASMA.OUT writes 0 at s=0 for " *
-                  "all harmonics, but ξ¹ ∝ s^(|m|-1) leaves |m|=1 finite there (VPLASMA's v¹, which " *
-                  "shares the same radial structure since v=γξ, carries the non-zero value). Copied " *
-                  "the adjacent radial point into s=0, as RZplot/MacReadVPLASMA.m:41 does. " *
-                  "dd.mhd_linear therefore differs from XPLASMA.OUT in exactly these $(length(fixed_m)) point(s)."
-        end
-        s, R0EXP, RM, ZM, Ns1, s_full, B0EXP = read_MARS_geometry("RMZM_F.OUT")
-        chi, R, Z = mars_flux_surface_RZ(RM, ZM, R0EXP, Ns1)
-        v1 = v2 = v3 = nothing
-        if isfile("VPLASMA.OUT")
-            _, v1, v2, v3 = read_MARS_eigenfunction("VPLASMA.OUT")
-        end
-        # Perturbed magnetic field. BPLASMA.OUT has NO equilibrium block (unlike X/VPLASMA)
-        # and spans plasma+vacuum. MARS writes it B0EXP-normalized; scale to Tesla for dd.
-        b1 = b2 = b3 = nothing
-        if isfile("BPLASMA.OUT")
-            _, b1, b2, b3 = read_MARS_eigenfunction("BPLASMA.OUT"; has_equilibrium_block=false)
-            b1 .*= B0EXP
-            b2 .*= B0EXP
-            b3 .*= B0EXP
-        end
-        mode = MarsModeStructure(s, m_pol, xi1, xi2, xi3, v1, v2, v3, b1, b2, b3, s_full, chi, R, Z)
-    else
-        @info "XPLASMA.OUT and/or RMZM_F.OUT not found; mode structure will not be stored in dd."
-    end
-
-    return MarsOutputs(n_tor, iter, growth, freq, ideal, mode)
 end
 
 
