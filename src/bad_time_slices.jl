@@ -12,12 +12,25 @@ to the steps that work one time slice at a time (`case_parameters(:D3D)`, `set_i
 `ActorFitProfiles`, `ActorDynamicPlasma`, `StudyPostdictive`), it turns a slice that fails from an error
 of the whole case into a dropped slice, following [`droppable_time_slices`](@ref). Without it (`nothing`)
 those steps throw as before.
+
+Each of those steps applies the rule to its own failures only: slices dropped by different steps are not
+counted together, so two neighbouring slices dropped by two steps do not end the shot.
+Errors of the code, not of a slice ([`slice_failure`](@ref)), are thrown in either case.
 """
 struct BadTimeSlices
     records::Vector{BadTimeSliceRecord}
 end
 
 BadTimeSlices() = BadTimeSlices(BadTimeSliceRecord[])
+
+"""
+    slice_failure(e) -> Bool
+
+Whether the error `e` can be blamed on the time slice (or the step) it came up on. An interrupt, an
+undefined name, a missing method, a stack overflow or running out of memory are the code's or the
+machine's: they are thrown, never recorded as a bad time slice.
+"""
+slice_failure(e) = !(e isa Union{InterruptException,UndefVarError,MethodError,StackOverflowError,OutOfMemoryError})
 
 function record!(bad::BadTimeSlices, time::Real, stage::AbstractString, reason, action::AbstractString)
     reason_str = reason isa Exception ? first(sprint(showerror, reason), 300) : string(reason)
@@ -62,7 +75,8 @@ function each_time_slice!(f::Function, bad_time_slices::Union{Nothing,BadTimeSli
         try
             f(k)
         catch e
-            isa(e, InterruptException) && rethrow()
+            slice_failure(e) || rethrow()
+            @debug "$stage: failed at $(times[k]) s" exception = (e, catch_backtrace())
             errs[k] = e
         end
     end
@@ -176,7 +190,8 @@ function init_dropping_bad_start!(init::Function, dd::IMAS.DD, ini::ParametersAl
         catch e
             failed_at = ini.time.simulation_start
             ini.time.simulation_start = t0
-            (isa(e, InterruptException) || failed_at != t0) && rethrow()
+            (!slice_failure(e) || failed_at != t0) && rethrow()
+            @debug "init at the simulation start ($t0 s) failed" exception = (e, catch_backtrace())
             eq_time = ini.general.dd.equilibrium.time
             k0 = something(findlast(<=(t0), eq_time), 1)
             (n_dropped == MAX_START_DROPS || k0 + 2 > length(eq_time)) && rethrow()

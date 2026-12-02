@@ -146,7 +146,8 @@ function _step(actor::ActorFitProfiles{D,P}) where {D<:Real,P<:Real}
                     foreach(ch -> IMAS.line_average(eqt, nes[kt][index], chρs[kt][index], ch.line_of_sight; n_points), dd.interferometer.channel)
                     return true
                 catch e
-                    isa(e, InterruptException) && rethrow()
+                    slice_failure(e) || rethrow()
+                    @debug "interferometer calibration failed at $(interferometer_calibration_times[kt]) s" exception = (e, catch_backtrace())
                     record!(actor.bad_time_slices, interferometer_calibration_times[kt], "interferometer calibration", e, "not used for the calibration")
                     return false
                 end
