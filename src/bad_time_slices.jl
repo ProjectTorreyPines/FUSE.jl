@@ -158,6 +158,9 @@ initialization of `dd` from it. With `bad_time_slices`, an `init()` failure drop
 the start from `ini.general.dd`, moves the start to the next equilibrium slice, empties `dd` and does both
 again, recording each slice dropped; after `MAX_START_DROPS` (5) of them, or with no later slice, the
 failure is thrown. A `prepare()` failure is thrown as is.
+
+An `init()` that fails with `ini.time.simulation_start` moved (as `init_pulse_schedule!` does while it goes
+through the later times) did not fail at the start: the start is restored and the failure is thrown, nothing dropped.
 """
 function init_dropping_bad_start!(init::Function, dd::IMAS.DD, ini::ParametersAllInits, bad_time_slices::Union{Nothing,BadTimeSlices};
     prepare::Function=() -> nothing)
@@ -167,11 +170,13 @@ function init_dropping_bad_start!(init::Function, dd::IMAS.DD, ini::ParametersAl
     end
     for n_dropped in 0:MAX_START_DROPS
         prepare()
+        t0 = ini.time.simulation_start
         try
             return init()
         catch e
-            isa(e, InterruptException) && rethrow()
-            t0 = ini.time.simulation_start
+            failed_at = ini.time.simulation_start
+            ini.time.simulation_start = t0
+            (isa(e, InterruptException) || failed_at != t0) && rethrow()
             eq_time = ini.general.dd.equilibrium.time
             k0 = something(findlast(<=(t0), eq_time), 1)
             (n_dropped == MAX_START_DROPS || k0 + 2 > length(eq_time)) && rethrow()

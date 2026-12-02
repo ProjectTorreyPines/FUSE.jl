@@ -63,4 +63,13 @@ end
     bad_time_slices = FUSE.BadTimeSlices()
     @test_throws ErrorException FUSE.init_dropping_bad_start!(() -> nothing, IMAS.dd(), ini, bad_time_slices; prepare=() -> error("no data"))
     @test isempty(bad_time_slices.records)
+    # an init() that fails while it has the start moved to a later time did not fail at the start:
+    # thrown at once, start restored, nothing dropped
+    ini.general.dd = dd_with_bad_eq()
+    ini.time.simulation_start = 0.2
+    later() = (ini.time.simulation_start = 0.6; error("bad slice at 0.6 s"))
+    @test_throws ErrorException FUSE.init_dropping_bad_start!(later, IMAS.dd(), ini, bad_time_slices)
+    @test ini.time.simulation_start == 0.2
+    @test isempty(bad_time_slices.records)
+    @test length(ini.general.dd.equilibrium.time) == 8
 end
