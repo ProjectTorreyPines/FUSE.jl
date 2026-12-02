@@ -149,7 +149,7 @@ function _step(actor::ActorFitProfiles{D,P}) where {D<:Real,P<:Real}
                     return true
                 catch e
                     slice_failure(e) || rethrow()
-                    @debug "interferometer calibration failed at $(interferometer_calibration_times[kt]) s" exception = (e, catch_backtrace())
+                    log_slice_failure("interferometer calibration failed at $(interferometer_calibration_times[kt]) s", e, catch_backtrace())
                     record!(actor.bad_time_slices, interferometer_calibration_times[kt], "interferometer calibration", e, "not used for the calibration")
                     return false
                 end

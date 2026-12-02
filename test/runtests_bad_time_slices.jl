@@ -79,11 +79,15 @@ end
     @test FUSE.slice_failure(BoundsError([1], 2))
     @test !FUSE.slice_failure(InterruptException())
     @test !FUSE.slice_failure(UndefVarError(:x))
-    @test !FUSE.slice_failure(MethodError(+, (nothing, 1)))
-    # an error of the code on some slices is thrown, not recorded as bad slices
+    # bad data provokes a MethodError too: it drops the slice, with a warning
+    @test FUSE.slice_failure(MethodError(+, (nothing, 1)))
     bad_time_slices = FUSE.BadTimeSlices()
     times = collect(0.1:0.1:0.8)
-    @test_throws MethodError FUSE.each_time_slice!(k -> k == 3 ? nothing + 1 : nothing, bad_time_slices, times, "stage")
+    @test (@test_logs (:warn, r"MethodError") FUSE.each_time_slice!(k -> k == 3 ? nothing + 1 : nothing, bad_time_slices, times, "stage")) == [3]
+    @test [x.time for x in bad_time_slices.records] ≈ [0.3]
+    # an error of the code on some slices is thrown, not recorded as bad slices
+    bad_time_slices = FUSE.BadTimeSlices()
+    @test_throws UndefVarError FUSE.each_time_slice!(k -> k == 3 ? throw(UndefVarError(:x)) : nothing, bad_time_slices, times, "stage")
     @test isempty(bad_time_slices.records)
     @test FUSE.each_time_slice!(k -> k == 3 ? error("bad data") : nothing, bad_time_slices, times, "stage") == [3]
     @test [x.time for x in bad_time_slices.records] ≈ [0.3]

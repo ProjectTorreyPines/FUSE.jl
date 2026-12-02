@@ -27,10 +27,28 @@ BadTimeSlices() = BadTimeSlices(BadTimeSliceRecord[])
     slice_failure(e) -> Bool
 
 Whether the error `e` can be blamed on the time slice (or the step) it came up on. An interrupt, an
-undefined name, a missing method, a stack overflow or running out of memory are the code's or the
-machine's: they are thrown, never recorded as a bad time slice.
+undefined name, a stack overflow or running out of memory are the code's or the machine's: they are
+thrown, never recorded as a bad time slice.
+
+A `MethodError` counts as a failure of the slice: bad data provokes it routinely (a search that finds
+nothing and returns `nothing`, an empty array). It can also be an error of the code, so
+[`log_slice_failure`](@ref) reports it as a warning.
 """
-slice_failure(e) = !(e isa Union{InterruptException,UndefVarError,MethodError,StackOverflowError,OutOfMemoryError})
+slice_failure(e) = !(e isa Union{InterruptException,UndefVarError,StackOverflowError,OutOfMemoryError})
+
+"""
+    log_slice_failure(msg, e, backtrace)
+
+Log an error that is about to be recorded as a bad time slice: at the debug level, except for a
+`MethodError`, which is a warning because it may be an error of the code and not of the data.
+"""
+function log_slice_failure(msg::AbstractString, e, backtrace)
+    if e isa MethodError
+        @warn "$msg with a MethodError, which may be an error of the code and not of the data" exception = (e, backtrace)
+    else
+        @debug msg exception = (e, backtrace)
+    end
+end
 
 function record!(bad::BadTimeSlices, time::Real, stage::AbstractString, reason, action::AbstractString)
     reason_str = reason isa Exception ? first(sprint(showerror, reason), 300) : string(reason)
@@ -76,7 +94,7 @@ function each_time_slice!(f::Function, bad_time_slices::Union{Nothing,BadTimeSli
             f(k)
         catch e
             slice_failure(e) || rethrow()
-            @debug "$stage: failed at $(times[k]) s" exception = (e, catch_backtrace())
+            log_slice_failure("$stage: failed at $(times[k]) s", e, catch_backtrace())
             errs[k] = e
         end
     end
@@ -191,7 +209,7 @@ function init_dropping_bad_start!(init::Function, dd::IMAS.DD, ini::ParametersAl
             failed_at = ini.time.simulation_start
             ini.time.simulation_start = t0
             (!slice_failure(e) || failed_at != t0) && rethrow()
-            @debug "init at the simulation start ($t0 s) failed" exception = (e, catch_backtrace())
+            log_slice_failure("init at the simulation start ($t0 s) failed", e, catch_backtrace())
             eq_time = ini.general.dd.equilibrium.time
             k0 = something(findlast(<=(t0), eq_time), 1)
             (n_dropped == MAX_START_DROPS || k0 + 2 > length(eq_time)) && rethrow()
