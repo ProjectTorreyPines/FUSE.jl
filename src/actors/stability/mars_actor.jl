@@ -1263,16 +1263,60 @@ end
     """
 
 function get_wall_data(machine::String)
-    if machine != "D3D" && machine != "ITER"
-        error("Unknown machine: $machine. Supported machines are 'D3D', 'ITER' for now.")
+    return IMAS.json2imas(mars_sample_file(machine, "_mars_wall.json")).wall.description_2d[].limiter.unit[1].outline
+end
+
+
+"""
+    mars_sample_file(machine, suffix) -> path
+
+Path to one of FUSE's `sample/` machine files, e.g. `mars_sample_file("DIII-D", "_machine.json")`.
+
+`machine` is spelled as `dd.dataset_description.data_entry.machine` spells it, which is
+`"DIII-D"` on saved D3D shots while the files are named `D3D_*` — hence the mapping rather
+than a plain `machine * suffix`.
+"""
+function mars_sample_file(machine::AbstractString, suffix::AbstractString)
+    stem = get(Dict("D3D" => "D3D", "DIII-D" => "D3D", "ITER" => "ITER"), machine, nothing)
+    stem === nothing &&
+        error("Unknown machine: $machine. Supported machines are 'D3D', 'DIII-D', 'ITER' for now.")
+    path = joinpath(__FUSE__, "sample", stem * suffix)
+    isfile(path) || error("$path does not exist")
+    return path
+end
+
+
+"""
+    with_machine_coils!(dd; machine) -> dd
+
+Give `dd` the machine's non-axisymmetric coils from `sample/<machine>_machine.json`, if it has
+none, and return `dd`. `machine` defaults to `dd.dataset_description.data_entry.machine`.
+
+`coils_non_axisymmetric` is static machine hardware: nothing in it depends on the shot, the
+time slice or the equilibrium. A `dd` saved before `sample/D3D_machine.json` existed simply has
+none, and can have it merged in rather than being regenerated.
+
+`FUSE.case_parameters(:D3D, ods_file)` already does this, by comma-chaining `D3D_machine.json`
+ahead of the shot so that `load_ods` merges both and `init!` copies the coils across. This is
+for a `dd` loaded straight from file with no `init!` — an archived shot, typically — which is
+the one route that would otherwise leave [`coil_endpoints`](@ref) with nothing to work from.
+"""
+function with_machine_coils!(dd::IMAS.DD; machine::AbstractString="")
+    isempty(dd.coils_non_axisymmetric.coil) || return dd
+
+    if isempty(machine)
+        ismissing(dd.dataset_description.data_entry, :machine) &&
+            error("dd.dataset_description.data_entry.machine is not set; pass machine=\"D3D\" explicitly")
+        machine = dd.dataset_description.data_entry.machine
     end
-    
-    file_path = dirname(dirname(pathof(FUSE)))* "/sample/"
-    file_path = joinpath(file_path, machine * "_mars_wall.json")
-    dd_wall = IMAS.json2imas(file_path).wall.description_2d[].limiter.unit[1].outline
 
-    return dd_wall
+    ods = IMAS.json2imas(mars_sample_file(machine, "_machine.json"))
+    isempty(ods.coils_non_axisymmetric.coil) &&
+        error("sample/$(machine)_machine.json holds no coils_non_axisymmetric")
+    dd.coils_non_axisymmetric = deepcopy(ods.coils_non_axisymmetric)
 
+    @info "Loaded $(length(dd.coils_non_axisymmetric.coil)) non-axisymmetric coils for $machine from sample/"
+    return dd
 end
 
 """
@@ -1576,7 +1620,9 @@ function coil_endpoints(dd::IMAS.DD, par)
         c = par.coils_RZ
         (isempty(c) || length(c) % 4 != 0) &&
             error("feedback=:$(par.feedback) fits a coil surface, but dd.coils_non_axisymmetric has no coils " *
-                  "and coils_RZ has $(length(c)) values (need [R1, Z1, R2, Z2] per coil row)")
+                  "and coils_RZ has $(length(c)) values (need [R1, Z1, R2, Z2] per coil row). A dd loaded " *
+                  "from a file saved before sample/*_machine.json existed has no coils: " *
+                  "FUSE.with_machine_coils!(dd) merges them in.")
         return permutedims(reshape(collect(float.(c)), 4, :))
     end
     rows = Vector{Vector{Float64}}()
