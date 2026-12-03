@@ -416,9 +416,9 @@ function pedestal_density_tanh(dd::IMAS.DD, par::OverrideParameters{P,FUSEparame
         @assert nn_prediction !== nothing "ne_from=:nn_predictor requires nn_prediction (call pedestal_nn_predict! first)"
         # the predictors' `ne` is the electron density AT rho_tor = nn_prediction.rho_ref (0.85),
         # valid in every regime — pin the profile there rather than at rho=0.9.
-        ne_ped = Float64(nn_prediction.ne) * 1e19 * density_factor
+        ne_ped = _nn_float64(nn_prediction.ne) * 1e19 * density_factor
         rho_pin = nn_prediction.rho_ref
-        @info "ActorPedestal: nn_predictor ne(ρ=$(rho_pin)) = $(round(nn_prediction.ne * density_factor; digits=3)) x 10^19 m^-3"
+        @info "ActorPedestal: nn_predictor ne(ρ=$(rho_pin)) = $(round(IMAS.force_float64(nn_prediction.ne) * density_factor; digits=3)) x 10^19 m^-3"
     else
         ne_ped = IMAS.get_from(dd, Val(:ne_ped), par.ne_from, rho09) * density_factor
         rho_pin = rho09
@@ -641,13 +641,13 @@ source appear in the result:
 | `bt` | T (signed) | `dd.equilibrium.vacuum_toroidal_field.b0` at `time` | same |
 """
 function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float64, period::Float64)
-    vals = Dict{String,Float64}()
+    vals = Dict{String,eltype(dd)}()   # dual numbers of a dual dd keep their derivatives
     aux = getfield(dd, :_aux)
 
     function _set!(name::AbstractString, value)
         value === nothing && return
         isfinite(value) || return
-        vals[name] = Float64(value)
+        vals[name] = value
         return
     end
     _window_mean(t, y) = _nn_window_mean(t, y, time, period)
@@ -827,6 +827,9 @@ currents, 14 % / 58 % with the divided ones.
 function build_fuse29_actuators(nn::Fuse29NN, dd::IMAS.DD; source::Symbol=:zmq, time::Float64=dd.global_time,
                                 replay_dd::Union{Nothing,IMAS.DD}=nothing)
     u = fuse29_median_actuators(nn)
+    if eltype(dd) <: ForwardDiff.Dual
+        u = convert(Vector{eltype(dd)}, u)   # the actuators keep their derivatives; `fuse29_step` then runs the Julia graph
+    end
     live = falses(FUSE29_N_ACTUATORS)
     aux = getfield(dd, :_aux)
 
@@ -835,7 +838,7 @@ function build_fuse29_actuators(nn::Fuse29NN, dd::IMAS.DD; source::Symbol=:zmq, 
         isfinite(value) || return
         idx = findfirst(==(name), nn.actuator_names)
         idx === nothing && error("build_fuse29_actuators: channel \"$name\" is not in the bundle contract")
-        u[idx] = Float32(value)
+        u[idx] = value
         live[idx] = true
         return
     end
@@ -964,9 +967,10 @@ function fuse29_predict!(actor::ActorPedestal)
         # switches to the wire at hand-off.
         src = t < handoff - eps ? :dd : par.fpe_source
         u, live = build_fuse29_actuators(nn, dd; source=src, time=t, replay_dd)
+        u_values = eltype(u) <: ForwardDiff.Dual ? IMAS.force_float64.(u) : u
         if !tr.units_checked && src == par.fpe_source
             tr.units_checked = true
-            for w in fuse29_check_units(nn, u)
+            for w in fuse29_check_units(nn, u_values)
                 @warn "ActorPedestal: fuse29 unit check — $w"
             end
             missing_ch = [String(name) for (name, l) in zip(nn.actuator_names, live) if !l]
@@ -974,9 +978,9 @@ function fuse29_predict!(actor::ActorPedestal)
                 @warn "ActorPedestal: fuse29 channels with no `$(par.fpe_source)` source, held at the training median: $(join(missing_ch, ", "))"
             end
         end
-        exc = fuse29_in_distribution(nn, u)
+        exc = fuse29_in_distribution(nn, u_values)
         isempty(exc) || @debug "ActorPedestal: fuse29 actuators outside training p1..p99 at t=$t s" excursions = exc
-        last_u .= u
+        last_u .= u_values
         return u
     end
 
@@ -1028,7 +1032,7 @@ function pedestal_nn_apply!(actor::ActorPedestal)
     # stays consistent with the post-ped_actor profiles.
     Ti_over_Te = ti_te_ratio(cp1d, par.T_ratio_pedestal, par.rho_nml, par.rho_ped)
 
-    function _apply_edge(profile::AbstractVector, value_eV::Float64, sep::Float64)
+    function _apply_edge(profile::AbstractVector, value_eV::Real, sep::Real)
         prof = copy(profile)
         prof[end] = sep
         if is_h_mode
@@ -1076,7 +1080,7 @@ function pedestal_nn_apply!(actor::ActorPedestal)
         if any_ion_rot
             IMAS.ωtor2sonic!(cp1d)
         end
-        @info "ActorPedestal: nn_predictor T_rot(ρ=$(rho_ref)) = $(round(T_rot_krads; digits=3)) krad/s"
+        @info "ActorPedestal: nn_predictor T_rot(ρ=$(rho_ref)) = $(round(IMAS.force_float64(T_rot_krads); digits=3)) krad/s"
     end
 
     return actor

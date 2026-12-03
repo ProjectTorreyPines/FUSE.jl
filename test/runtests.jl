@@ -43,6 +43,9 @@ else
 
     # forward-mode AD: whole actors on a dual-typed dd, every derivative against finite differences
     include("runtests_dual_actors.jl")
+
+    # Julia graph of the pedestal predictor network (random weights, synthetic sequences)
+    include("runtests_pedestal_nn_graph.jl")
     
     println(FUSE.timer)
 end
