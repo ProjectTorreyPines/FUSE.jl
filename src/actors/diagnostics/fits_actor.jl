@@ -310,7 +310,9 @@ end
 
 function time_basis_average!(experimental_ids::IMAS.IDS, time_basis::Vector{Float64}, time_averaging::Float64)
     tg = IMAS.time_dependent_leaves(experimental_ids)
-    times_coords = Dict{IMAS.IDS,IMAS.Coordinate}()
+    # keyed by identity: IDSs compare by content, so two channels with equal records would share one entry
+    # and one of them would keep its old time base
+    times_coords = IdDict{IMAS.IDS,IMAS.Coordinate}()
     for group in values(tg)
         for leaf in group
             data = IMAS.smooth_by_convolution(leaf.ids, leaf.field, time_basis; window_size=time_averaging)
