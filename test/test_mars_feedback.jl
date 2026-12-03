@@ -41,6 +41,9 @@ function coil_only_dd(; B0::Float64=2.0, R0::Float64=1.6955, machine::AbstractSt
     dd.equilibrium.time_slice[1].time = 0.0
     dd.equilibrium.time_slice[1].global_quantities.vacuum_toroidal_field.b0 = B0
     dd.equilibrium.vacuum_toroidal_field.r0 = R0
+    # These really are DIII-D coils, so declare the machine: configure_coil_current! warns when it
+    # falls back to the DIII-D toroidal waveform on a machine it cannot confirm is DIII-D.
+    dd.dataset_description.data_entry.machine = machine
     return FUSE.with_machine_coils!(dd; machine)
 end
 

@@ -1103,8 +1103,15 @@ function configure_coils!(mars_namelist, dd::IMAS.DD, par)
     fb = mars_namelist.FEEDBACK
     ncoil = size(coils, 1)
     fb.NCOIL, fb.IFEED, fb.FCCHI, fb.FWCHI = ncoil, IFEED, FCCHI, FWCHI
-    @info "Coils: NCOIL=$(fb.NCOIL), IFEED=$IFEED (s=$(round(s[IFEED]; digits=4))), FCCHI=$(round.(FCCHI; digits=5)), " *
-          "FWCHI=$(round.(FWCHI; digits=5)); coil ends lie within $(round(maximum(dist); sigdigits=3)) m of the surface"
+
+    # The coil surface has to stay inside CHEASE's far-field edge REXT
+    REXT = maximum(s)
+    s[IFEED] < REXT || error("the coil surface landed on CHEASE's far-field boundary " *
+                             "(s=$(s[IFEED]), REXT=$REXT); there is no vacuum region outside the " *
+                             "coils left for MARS to apply its boundary condition in")
+    @info "Coils: NCOIL=$(fb.NCOIL), IFEED=$IFEED (s=$(round(s[IFEED]; digits=4)) of REXT=$REXT), " *
+          "FCCHI=$(round.(FCCHI; digits=5)), FWCHI=$(round.(FWCHI; digits=5)); " *
+          "coil ends lie within $(round(maximum(dist); sigdigits=3)) m of the surface"
 
     # vacuum mesh as MARS sees it (surfaces 1:NV, every 8th χ line), with the coil surface IFEED and the coils
     if par.do_plot
@@ -1150,6 +1157,20 @@ function configure_coil_current!(mars_namelist, dd::IMAS.DD, par)
     length(geom) == ncoil || isempty(geom) ||
         error("coil_tor_geometry found $(length(geom)) coil row(s) but NCOIL = $ncoil")
     pattern = isempty(par.coil_pattern) ? nothing : par.coil_pattern
+
+    # MARS.coil_toroidal_pattern tabulates DIII-D's experimental waveforms and guards on N == 6,
+    # but six coils per row is not an identification: another machine's six-coil array would get
+    # them silently. Only this function knows the machine, so the warning lives here.
+    if pattern === nothing
+        machine = ismissing(dd.dataset_description.data_entry, :machine) ? "" :
+                  dd.dataset_description.data_entry.machine
+        machine in ("D3D", "DIII-D") ||
+            @warn "no coil_pattern given, so FEEDI falls back to the DIII-D n=$(Int(n_tor)) " *
+                  "waveform from MARS.coil_toroidal_pattern" *
+                  (isempty(machine) ? "" : " on machine \"$machine\"") *
+                  ". The toroidal waveform is an experimental choice, not geometry — set the " *
+                  "coil_pattern actor parameter to give this machine's own."
+    end
 
     phases = if isempty(par.coil_phase)
         zeros(ncoil)
