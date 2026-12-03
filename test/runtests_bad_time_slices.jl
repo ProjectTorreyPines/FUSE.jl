@@ -83,7 +83,7 @@ end
     @test FUSE.slice_failure(MethodError(+, (nothing, 1)))
     bad_time_slices = FUSE.BadTimeSlices()
     times = collect(0.1:0.1:0.8)
-    @test (@test_logs (:warn, r"MethodError") FUSE.each_time_slice!(k -> k == 3 ? nothing + 1 : nothing, bad_time_slices, times, "stage")) == [3]
+    @test (@test_logs (:warn, r"may be an error of the code") (:warn, r"dropped 1 of 8") FUSE.each_time_slice!(k -> k == 3 ? nothing + 1 : nothing, bad_time_slices, times, "stage")) == [3]
     @test [x.time for x in bad_time_slices.records] ≈ [0.3]
     # an error of the code on some slices is thrown, not recorded as bad slices
     bad_time_slices = FUSE.BadTimeSlices()
