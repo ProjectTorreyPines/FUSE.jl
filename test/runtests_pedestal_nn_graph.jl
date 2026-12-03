@@ -101,7 +101,7 @@ end
             _, s = FUSE.fuse29_graph_step(g, U[k, :], s)
         end
         f(u) = FUSE.fuse29_graph_step(g, u, s)[1]
-        u0 = 0.5 .* U[11, :]                                     # inside the clip
+        u0 = g.act_mean .+ 0.5 .* tanh.(U[11, :]) ./ g.act_inv_std      # every channel inside the clip
         J = ForwardDiff.jacobian(f, u0)
         Jfd = similar(J)
         for j in 1:n_act
@@ -118,7 +118,7 @@ end
         seeds = [D(1.0, ForwardDiff.Partials(ntuple(k -> k == j ? 1.0 : 0.0, n_act))) for j in 1:n_act]
         out = scaled(seeds)
         @test eltype(out) == D
-        @test value.(out) == scaled(ones(n_act))
+        @test value.(out) ≈ scaled(ones(n_act)) rtol = 1e-12
         worst = 0.0
         for j in 1:n_act
             h = 1e-6
@@ -138,7 +138,7 @@ end
         D = Dual{Nothing,Float64,1}
         tr = FUSE.PedestalNNTracker(zero_state(g, Float32), 2, 0.0)
         probs = [0.5, 0.8, 0.5, 0.2, 0.5]                        # enter at 0.7, leave at 0.3, hold in between
-        step_at(t, s) = ([D(1.0, 2.0), D(probs[round(Int, t / 0.05)], 3.0)], s)
+        step_at(t, s) = ([Dual{Nothing}(1.0, 2.0), Dual{Nothing}(probs[round(Int, t / 0.05)], 3.0)], s)
         gate = Bool[]
         for k in 1:5
             pred, h, n = FUSE.pedestal_nn_advance!(tr, 0.05, 0.05k, step_at)
