@@ -119,7 +119,22 @@ function run_postdictive_case(device::Symbol, shot::Int; kw_case_parameters::Dic
     return (dd=dd, dd_exp=dd_exp)
 end
 
-function run_postdictive_case!(
+function run_postdictive_case!(dd::IMAS.DD, dd_exp::IMAS.DD, device::Symbol, shot::Int;
+    savedir::AbstractString=abspath("."), drop_bad_time_slices::Bool=false, kw...)
+    bad_time_slices = drop_bad_time_slices ? BadTimeSlices() : nothing
+    try
+        return _run_postdictive_case!(dd, dd_exp, device, shot; savedir, bad_time_slices, kw...)
+    finally
+        # also when the case fails: what was dropped until then is what the failure has to be read with
+        if bad_time_slices !== nothing && !isempty(savedir)
+            open(joinpath(savedir, "bad_time_slices.json"), "w") do io
+                JSON.print(io, bad_time_slices.records, 1)
+            end
+        end
+    end
+end
+
+function _run_postdictive_case!(
     dd::IMAS.DD,
     dd_exp::IMAS.DD,
     device::Symbol,
@@ -136,11 +151,11 @@ function run_postdictive_case!(
     qmin_desired::Float64=1.0,
     sawteeth_period::Float64=0.25,
     act_overrides::Union{Nothing,ParametersAllActors}=nothing,
-    drop_bad_time_slices::Bool=false,
     ida_lite_path::Union{String,Missing}=missing,
     ida_lite_bad_times::AbstractVector{<:Real}=Float64[],
     ida_lite_allow_zipfit_base::Bool=false,
     kw_ida_lite::Dict{Symbol,Any}=Dict{Symbol,Any}(),
+    bad_time_slices::Union{Nothing,BadTimeSlices}=nothing,
     kw_case_parameters::Dict{Symbol,Any}
 )
 
@@ -154,7 +169,6 @@ function run_postdictive_case!(
     @info "StudyPostdictive: case_parameters($(repr(device)), $shot; $(repr(kw_case_parameters))...)"
     # DIII-D: the source tree of each equilibrium slice (case_parameters' EFIT_fallback_tree)
     efit_provenance = device === :D3D ? Dict{String,Any}() : nothing
-    bad_time_slices = drop_bad_time_slices ? BadTimeSlices() : nothing
     kw_case = copy(kw_case_parameters)
     efit_provenance === nothing || (kw_case[:efit_provenance] = efit_provenance)
     bad_time_slices === nothing || (kw_case[:bad_time_slices] = bad_time_slices)
@@ -342,12 +356,6 @@ function run_postdictive_case!(
 
         open(joinpath(savedir, "step_provenance.json"), "w") do io
             JSON.print(io, Dict("start" => t0, "δt" => Δt / Nt, "Nt" => Nt, "end" => t0 + Δt, "reached" => dd.global_time), 1)
-        end
-
-        if bad_time_slices !== nothing
-            open(joinpath(savedir, "bad_time_slices.json"), "w") do io
-                JSON.print(io, bad_time_slices.records, 1)
-            end
         end
 
         if save_gif

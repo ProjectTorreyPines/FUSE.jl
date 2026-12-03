@@ -49,6 +49,8 @@ receives the source tree of each slice (see [`d3d_efit_fallback!`](@ref)).
 
 With `bad_time_slices`, time slices that the equilibrium flux surfaces, the profile fits or the
 pedestal setup fail on are dropped and recorded there instead of failing the case ([`BadTimeSlices`](@ref)).
+The same holds for the slices of `EFIT_fallback_tree`: those that cannot be used do not fill a gap, and the
+ones a gap asked for are recorded.
 
 `rho_grid` sets the number of radial points of the profile fit (`act.ActorFitProfiles.rho_grid`; `nothing` keeps its default).
 """
@@ -240,11 +242,15 @@ function case_parameters(::Val{:D3D}, shot::Int;
     # the fetch does not fill equilibrium.code.name: record the tree, then backfill its gaps from a fallback tree
     dd1.equilibrium.code.name = EFIT_tree_name
     if !isempty(EFIT_fallback_tree) && EFIT_fallback_tree != EFIT_tree_name
+        # the fallback tree's unusable slices go to a record of their own: only those the gaps asked for are kept
+        fallback_bad = bad_time_slices === nothing ? nothing : BadTimeSlices()
         fetch_fallback() = case_parameters(Val(:D3D), shot;
             fit_profiles=false, EFIT_tree=EFIT_fallback_tree, PROFILES_tree, CER_analysis_type,
             PROFILES_run_id, omfit_host=omfit_host_original, omfit_root, omas_root,
-            use_local_cache=true, use_interferometer, pull_gslite_min, offaxis_beams, counter_beams, data_dir)[1].general.dd
+            use_local_cache=true, use_interferometer, pull_gslite_min, offaxis_beams, counter_beams, data_dir,
+            bad_time_slices=fallback_bad)[1].general.dd
         prov = d3d_efit_fallback!(dd1, fetch_fallback, EFIT_tree_name, EFIT_fallback_tree; gap_factor=EFIT_gap_factor, hard_gap_s=EFIT_hard_gap_s)
+        fallback_bad === nothing || d3d_efit_fallback_bad_slices!(bad_time_slices, fallback_bad, prov)
     else
         prov = efit_provenance === nothing ? nothing : d3d_efit_provenance(dd1, EFIT_tree_name, EFIT_fallback_tree; gap_factor=EFIT_gap_factor, hard_gap_s=NaN)
     end
@@ -450,6 +456,22 @@ function d3d_efit_provenance(dd1::IMAS.DD, primary::AbstractString, fallback::Ab
         "checks" => checks,
         "slice_times" => [ts.time for ts in dd1.equilibrium.time_slice],
         "slice_trees" => collect(String, slice_trees))
+end
+
+"""
+    d3d_efit_fallback_bad_slices!(bad_time_slices::BadTimeSlices, fallback_bad::BadTimeSlices, prov::AbstractDict)
+
+Of the slices the fallback tree could not use (`fallback_bad`), record in `bad_time_slices` those the primary
+tree would have taken: inside a gap of the provenance `prov` of [`d3d_efit_fallback!`](@ref), or all of them
+when it has no gaps (the fallback replaced a primary tree with too few slices). The stage names the fallback tree.
+"""
+function d3d_efit_fallback_bad_slices!(bad_time_slices::BadTimeSlices, fallback_bad::BadTimeSlices, prov::AbstractDict)
+    gaps = prov["gaps"]
+    for r in fallback_bad.records
+        (isempty(gaps) || any(g -> g["t_lo"] < r.time < g["t_hi"], gaps)) || continue
+        record!(bad_time_slices, r.time, "$(prov["fallback_tree"]) fallback: $(r.stage)", r.reason, "not used to fill $(prov["primary_tree"])")
+    end
+    return bad_time_slices
 end
 
 """
