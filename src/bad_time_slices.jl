@@ -12,12 +12,43 @@ to the steps that work one time slice at a time (`case_parameters(:D3D)`, `set_i
 `ActorFitProfiles`, `ActorDynamicPlasma`, `StudyPostdictive`), it turns a slice that fails from an error
 of the whole case into a dropped slice, following [`droppable_time_slices`](@ref). Without it (`nothing`)
 those steps throw as before.
+
+Each of those steps applies the rule to its own failures only: slices dropped by different steps are not
+counted together, so two neighbouring slices dropped by two steps do not end the shot.
+Errors of the code, not of a slice ([`slice_failure`](@ref)), are thrown in either case.
 """
 struct BadTimeSlices
     records::Vector{BadTimeSliceRecord}
 end
 
 BadTimeSlices() = BadTimeSlices(BadTimeSliceRecord[])
+
+"""
+    slice_failure(e) -> Bool
+
+Whether the error `e` can be blamed on the time slice (or the step) it came up on. An interrupt, an
+undefined name, a stack overflow or running out of memory are the code's or the machine's: they are
+thrown, never recorded as a bad time slice.
+
+A `MethodError` counts as a failure of the slice: bad data provokes it routinely (a search that finds
+nothing and returns `nothing`, an empty array). It can also be an error of the code, so
+[`log_slice_failure`](@ref) reports it as a warning.
+"""
+slice_failure(e) = !(e isa Union{InterruptException,UndefVarError,StackOverflowError,OutOfMemoryError})
+
+"""
+    log_slice_failure(msg, e, backtrace)
+
+Log an error that is about to be recorded as a bad time slice: at the debug level, except for a
+`MethodError`, which is a warning because it may be an error of the code and not of the data.
+"""
+function log_slice_failure(msg::AbstractString, e, backtrace)
+    if e isa MethodError
+        @warn "$msg with a MethodError, which may be an error of the code and not of the data" exception = (e, backtrace)
+    else
+        @debug msg exception = (e, backtrace)
+    end
+end
 
 function record!(bad::BadTimeSlices, time::Real, stage::AbstractString, reason, action::AbstractString)
     reason_str = reason isa Exception ? first(sprint(showerror, reason), 300) : string(reason)
@@ -62,7 +93,8 @@ function each_time_slice!(f::Function, bad_time_slices::Union{Nothing,BadTimeSli
         try
             f(k)
         catch e
-            isa(e, InterruptException) && rethrow()
+            slice_failure(e) || rethrow()
+            log_slice_failure("$stage: failed at $(times[k]) s", e, catch_backtrace())
             errs[k] = e
         end
     end
@@ -158,6 +190,9 @@ initialization of `dd` from it. With `bad_time_slices`, an `init()` failure drop
 the start from `ini.general.dd`, moves the start to the next equilibrium slice, empties `dd` and does both
 again, recording each slice dropped; after `MAX_START_DROPS` (5) of them, or with no later slice, the
 failure is thrown. A `prepare()` failure is thrown as is.
+
+An `init()` that fails with `ini.time.simulation_start` moved (as `init_pulse_schedule!` does while it goes
+through the later times) did not fail at the start: the start is restored and the failure is thrown, nothing dropped.
 """
 function init_dropping_bad_start!(init::Function, dd::IMAS.DD, ini::ParametersAllInits, bad_time_slices::Union{Nothing,BadTimeSlices};
     prepare::Function=() -> nothing)
@@ -167,11 +202,14 @@ function init_dropping_bad_start!(init::Function, dd::IMAS.DD, ini::ParametersAl
     end
     for n_dropped in 0:MAX_START_DROPS
         prepare()
+        t0 = ini.time.simulation_start
         try
             return init()
         catch e
-            isa(e, InterruptException) && rethrow()
-            t0 = ini.time.simulation_start
+            failed_at = ini.time.simulation_start
+            ini.time.simulation_start = t0
+            (!slice_failure(e) || failed_at != t0) && rethrow()
+            log_slice_failure("init at the simulation start ($t0 s) failed", e, catch_backtrace())
             eq_time = ini.general.dd.equilibrium.time
             k0 = something(findlast(<=(t0), eq_time), 1)
             (n_dropped == MAX_START_DROPS || k0 + 2 > length(eq_time)) && rethrow()

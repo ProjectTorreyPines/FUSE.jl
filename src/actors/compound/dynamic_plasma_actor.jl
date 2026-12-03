@@ -21,6 +21,7 @@
         Entry{Int}("-",
             "Abort after this many consecutive failures of the same substep. 1 = fail fast on the first failure (the pre-guard behaviour); 0 = never abort, survive any number. " *
             "Missing resolves to 10 when ActorZMQ is enabled, 2 when dropping bad time slices (`bad_time_slices`: a single failed step is survived, two in a row end the run) and 1 otherwise: " *
+            "the failures are counted per substep, so different substeps failing in turn do not add up. " *
             "a coupled run has to ride out a non-reproducible partner, a standalone study should still fail loudly.";
             default=missing)
     #== display and debugging parameters ==#
@@ -336,6 +337,8 @@ function guarded_substep(actor::ActorDynamicPlasma, v::Val, δt::Float64; progr=
         actor.substep_consecutive[name] = 0
     catch e
         isa(e, InterruptException) && rethrow(e)
+        # dropping bad time slices excuses a step the data made fail, not an error of the code
+        (actor.bad_time_slices === nothing || slice_failure(e)) || rethrow(e)
         actor.substep_failures[name] = get(actor.substep_failures, name, 0) + 1
         streak = get(actor.substep_consecutive, name, 0) + 1
         actor.substep_consecutive[name] = streak
