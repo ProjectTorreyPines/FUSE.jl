@@ -41,7 +41,9 @@ const PEDESTAL_NN_HF_REVISION_ENV = "FUSE_PEDESTAL_NN_HF_REVISION"
 const PEDESTAL_NN_SEED_ENV = "FUSE_PEDESTAL_NN_SEED"
 
 const PEDESTAL_NN_HF_REPO_DEFAULT = "SCS-Lab/FUSE29-Pedestal-model"
-const PEDESTAL_NN_HF_REVISION_DEFAULT = "main"
+# Pinned to the commit that holds the fuse29 bundle: the repository's `main` has moved on to a successor model
+# and no longer serves these files.
+const PEDESTAL_NN_HF_REVISION_DEFAULT = "39d7e43599eeef90cfb0dee1ddfafa6649e21272"
 const PEDESTAL_NN_DEFAULT_SEED = 0
 # default hysteretic H-mode gate of fuse29 (docs/GATING.md, docs/DIGITAL_TWIN.md §6 of the model)
 const FUSE29_HMODE_ENTER = 0.7
@@ -210,7 +212,7 @@ trying to write into the mount.
 # Container build usage (eager, pre-baked)
 
 ```
-ARG PEDESTAL_NN_HF_REVISION=main
+ARG PEDESTAL_NN_HF_REVISION=39d7e43599eeef90cfb0dee1ddfafa6649e21272
 ENV FUSE_PEDESTAL_NN_DIR=/opt/fuse29/artifacts
 RUN julia --project=\$FUSE_DIR -e \\
     'using FUSE; FUSE.download_pedestal_nn!(ENV["FUSE_PEDESTAL_NN_DIR"]; revision=ENV["PEDESTAL_NN_HF_REVISION"])'
