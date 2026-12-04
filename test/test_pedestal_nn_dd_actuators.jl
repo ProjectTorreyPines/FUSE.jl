@@ -67,6 +67,18 @@ else
         @test live[idx("bt")] && u[idx("bt")] == -2.0f0
         @test live[idx("gasa_cal")] && isapprox(u[idx("gasa_cal")], 10.0; rtol=1e-4)
         @test !live[idx("gasb_cal")]
+        # gas flows come from the replay dd when it carries them: a time-dependent simulation trims the valves of
+        # `dd` to its start time, which would hold every flow at its start value
+        replay = IMAS.dd()
+        rvalve = resize!(replay.gas_injection.valve, 1)[1]
+        rvalve.name = "GASA"
+        rvalve.flow_rate.time = t
+        rvalve.flow_rate.data = fill(2.0 * FUSE.PA_M3_PER_TORR_L, length(t))
+        ur, liver = FUSE.build_fuse29_actuators(nn, dd; source=:dd, time=0.5, replay_dd=replay)
+        @test liver[idx("gasa_cal")] && isapprox(ur[idx("gasa_cal")], 2.0; rtol=1e-4)
+        # a replay dd without valves leaves the gas to `dd`
+        ue, _ = FUSE.build_fuse29_actuators(nn, dd; source=:dd, time=0.5, replay_dd=IMAS.dd())
+        @test isapprox(ue[idx("gasa_cal")], 10.0; rtol=1e-4)
         # torque from geometry: 2 P R / v (momentum rate of a beam of power P), v = sqrt(2 E e / m_D); no energy fractions in this dd
         v = sqrt(2 * 80.0e3 * IMAS.mks.e / (2.0 * IMAS.mks.m_u))
         @test live[idx("tinj")] && isapprox(u[idx("tinj")], 2 * 2.0e6 * 1.15 / v; rtol=1e-5)

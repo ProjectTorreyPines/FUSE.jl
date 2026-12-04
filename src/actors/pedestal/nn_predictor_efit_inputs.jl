@@ -552,7 +552,7 @@ function build_fuse_efit_inputs(nn::FuseEfitNN, dd::IMAS.DD; source::Symbol=:zmq
     _flag!(name::AbstractString, on::Bool) = (indicators[findfirst(==(name), nn.indicator_names)] = on ? 1.0f0 : 0.0f0)
 
     # -- heating, torque, fuelling, field --
-    common = _pedestal_nn_common_actuators(dd; source, time, period)
+    common = _pedestal_nn_common_actuators(dd; source, time, period, replay_dd)
     for (name, value) in common
         _set!(name == "ech" ? "ech_mw" : name, value)
     end
