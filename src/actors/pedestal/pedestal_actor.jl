@@ -595,6 +595,19 @@ function _nn_aux_value_at(aux, key::Symbol, time::Float64)
     return rec.values[idx]
 end
 
+# Mean of the samples of such a record over the tick interval (time - period, time], the same convention as
+# `_nn_window_mean` for the `:dd` source; the latest causal sample when the interval holds none (a host that
+# exchanges less often than once per tick). One sample per tick gives that sample.
+function _nn_aux_window_mean(aux, key::Symbol, time::Float64, period::Float64)
+    haskey(aux, key) || return nothing
+    rec = aux[key]
+    (hasproperty(rec, :times) && hasproperty(rec, :values)) || return nothing
+    isempty(rec.times) && return nothing
+    idx = findall(τ -> time - period + 1e-9 < τ <= time + 1e-9, rec.times)
+    isempty(idx) && return _nn_aux_value_at(aux, key, time)
+    return sum(rec.values[idx]) / length(idx)
+end
+
 function _nn_interp_at(t::AbstractVector, y::AbstractVector, time::Float64, scheme::Symbol)
     (isempty(t) || length(t) != length(y)) && return nothing
     length(t) == 1 && return y[1]
@@ -697,12 +710,14 @@ function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float6
         end
 
     elseif source == :zmq
-        let v = _nn_aux_value_at(aux, :zmq_Pnbi, time); v === nothing || _set!("pinj", v / 1e6); end
-        let v = _nn_aux_value_at(aux, :zmq_Pech, time); v === nothing || _set!("ech", v / 1e6); end
+        # means over the tick, as for the `:dd` source and as in the training data: a sample taken at the
+        # exchange time alone can sit on the same phase of a modulated source at every tick
+        let v = _nn_aux_window_mean(aux, :zmq_Pnbi, time, period); v === nothing || _set!("pinj", v / 1e6); end
+        let v = _nn_aux_window_mean(aux, :zmq_Pech, time, period); v === nothing || _set!("ech", v / 1e6); end
         for (k, name) in zip(
                 (:zmq_gasa_cal, :zmq_gasb_cal, :zmq_gasc_cal, :zmq_gasd_cal, :zmq_gase_cal),
                 ("gasa_cal",    "gasb_cal",    "gasc_cal",    "gasd_cal",    "gase_cal"))
-            v = _nn_aux_value_at(aux, k, time)
+            v = _nn_aux_window_mean(aux, k, time, period)
             v === nothing || _set!(name, v)
         end
 
@@ -721,7 +736,7 @@ function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float6
     # consistent, and only this NN input is pinned to the injected torque.
     tinj_set = false
     if source == :zmq
-        let v = _nn_aux_value_at(aux, :zmq_tinj_per_beam, time)
+        let v = _nn_aux_window_mean(aux, :zmq_tinj_per_beam, time, period)
             if v !== nothing
                 _set!("tinj", sum(v))
                 tinj_set = true
@@ -786,7 +801,7 @@ authors' recommended stand-in; the mean vector is jointly unphysical and zeros
 put the coil channels several sigma out) and their `live` flag stays `false`.
 
 `source = :zmq` reads the live GSLite signals stored in `dd._aux` by
-`ActorZMQ.receive!` (latest causal sample at `time`); `source = :dd` reads
+`ActorZMQ.receive!` (mean of the samples in the tick ending at `time`, else the latest causal sample); `source = :dd` reads
 standard IMAS fields (no ZMQ required).
 
 | channel | units | `:zmq` | `:dd` |
