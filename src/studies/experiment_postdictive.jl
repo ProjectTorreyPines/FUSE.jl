@@ -33,6 +33,7 @@ Base.@kwdef mutable struct FUSEparameters__ParametersStudyPostdictive{T<:Real} <
     qed_δt::Entry{Float64} = Entry{Float64}("s", "ActorQED internal time step (sets ActorQED.Nt per macro step; missing: ActorQED.Nt as is)"; default=missing, check=x -> @assert x > 0 "qed_δt must be > 0")
     qmin_desired::Entry{Float64} = Entry{Float64}("-", "ActorQED and ActorSawteethSource qmin_desired (ActorDynamicPlasma sets ActorQED.qmin_desired to 1.0 if ≤ 0 with evolve_sawteeth and to 0.0 without, and passes it to ActorSawteethSource)"; default=1.0, check=x -> @assert x >= 0 "qmin_desired must be >= 0")
     sawteeth_period::Entry{Float64} = Entry{Float64}("s", "ActorSawteethSource.period: keep flattening this long after the last sawtooth"; default=0.25)
+    nbi_power_weighted_fractions::Entry{Bool} = Entry{Bool}("-", "DIII-D: beam component fractions power-weighted over the simulated window and used by ActorSimpleNB (sets its power_fractions to :beam_power_fraction; false: per-component maximum over the shot, read by ActorSimpleNB only if that switch is set; other devices: ignored)"; default=true)
     drop_bad_time_slices::Entry{Bool} =
         Entry{Bool}("-", "Drop the experimental time slices that cannot be used, and survive a single failed step of the run, instead of failing the shot " *
                          "(the case must support `bad_time_slices`, e.g. :D3D); what was dropped and why goes to bad_time_slices.json"; default=false)
@@ -97,7 +98,7 @@ function run_postdictive_case(study::StudyPostdictive, shot::Int; kw_case_parame
             # these may be unset (missing), which reading them as sty.<name> refuses
             start_time, end_time, qed_δt = (getproperty(sty, name, missing) for name in (:start_time, :end_time, :qed_δt))
             run_postdictive_case(device, shot; savedir, sty.reconstruction, sty.verbose, start_time, end_time, sty.δt, sty.δt_exact, qed_δt,
-                sty.qmin_desired, sty.sawteeth_period, sty.drop_bad_time_slices, act_overrides=study.act, kw_case_parameters)
+                sty.qmin_desired, sty.sawteeth_period, sty.nbi_power_weighted_fractions, sty.drop_bad_time_slices, act_overrides=study.act, kw_case_parameters)
         end
     end
 end
@@ -140,6 +141,7 @@ function _run_postdictive_case!(
     qed_δt::Union{Float64,Missing}=missing,
     qmin_desired::Float64=1.0,
     sawteeth_period::Float64=0.25,
+    nbi_power_weighted_fractions::Bool=true,
     act_overrides::Union{Nothing,ParametersAllActors}=nothing,
     bad_time_slices::Union{Nothing,BadTimeSlices}=nothing,
     kw_case_parameters::Dict{Symbol,Any}
@@ -175,8 +177,17 @@ function _run_postdictive_case!(
         return (; t0=start, Nt=steps, Δt=δt_exact ? steps * δt : stop - start)
     end
 
+    # the time window and what follows from it, redone if init_dropping_bad_start! moves the start
+    function prepare()
+        (; t0, Δt) = time_window()
+        if nbi_power_weighted_fractions && device === :D3D
+            # also switches ActorSimpleNB to these fractions (study.act, applied later, can still override)
+            d3d_nbi_power_weighted_fractions!(ini, act, t0, t0 + Δt)
+        end
+    end
+
     # init
-    init_dropping_bad_start!(dd, ini, bad_time_slices; prepare=time_window) do
+    init_dropping_bad_start!(dd, ini, bad_time_slices; prepare) do
         @info "StudyPostdictive: ini.time.simulation_start = $(ini.time.simulation_start)"
         FUSE.init!(dd, ini, act)
     end
