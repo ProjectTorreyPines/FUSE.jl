@@ -1,6 +1,6 @@
 using FUSE
 using Test
-import TurbulentTransport
+import FUSE.TurbulentTransport
 
 @testset "ActorFINN.relax" begin
     finn_model = "finn_sat3_d3d_withnegD"
