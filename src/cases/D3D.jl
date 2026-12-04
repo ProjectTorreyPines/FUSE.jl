@@ -452,6 +452,21 @@ function d3d_nbi_power_weighted_fractions!(ini::ParametersAllInits, t0::Real, t1
 end
 
 """
+    d3d_nbi_power_weighted_fractions!(ini::ParametersAllInits, act::ParametersAllActors, t0::Real, t1::Real)
+
+As `d3d_nbi_power_weighted_fractions!(ini, t0, t1)`, and has the beam deposition use the result:
+`ActorSimpleNB` reads `beam_power_fraction` only with `power_fractions = :beam_power_fraction`, which
+this sets when at least one unit was replaced. Otherwise `act` is left as it is.
+"""
+function d3d_nbi_power_weighted_fractions!(ini::ParametersAllInits, act::ParametersAllActors, t0::Real, t1::Real)
+    n = d3d_nbi_power_weighted_fractions!(ini, t0, t1)
+    if n > 0
+        act.ActorSimpleNB.power_fractions = :beam_power_fraction
+    end
+    return n
+end
+
+"""
     d3d_efit_interior_gaps(time::AbstractVector, gap_factor::Real, hard_gap_s::Real)
 
 Intervals `(time[i], time[i+1])`, `i >= 2`, wider than `gap_factor` times the median spacing or `>= hard_gap_s`.
