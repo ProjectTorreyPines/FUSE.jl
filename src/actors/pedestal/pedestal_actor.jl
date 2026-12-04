@@ -626,7 +626,7 @@ function _nn_window_mean(t::AbstractVector, y::AbstractVector, time::Float64, pe
 end
 
 """
-    _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float64, period::Float64, replay_dd=nothing) -> Dict{String,Float64}
+    _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float64, period::Float64) -> Dict{String,Float64}
 
 The actuator channels that fuse29 and fuse_efit share, for the `period` interval
 ending at `time`, in the models' physical units. Only channels that have a
@@ -636,12 +636,11 @@ source appear in the result:
 |---|---|---|---|
 | `pinj` | MW | `dd._aux[:zmq_Pnbi]` (W) / 1e6 | Σ `dd.pulse_schedule.nbi.unit[].power.reference` (W) / 1e6, window mean |
 | `tinj` | N·m | Σ `dd._aux[:zmq_tinj_per_beam]`; else Σ NBI `core_sources` `torque_tor` within one tick of `time`; else the beam geometry as `:dd` | injected torque from the beam geometry, Σ `dd.nbi.unit[]` Σ_k 2 P_k R_tang / v_k × direction over the energy components (window mean of the launched power); without beam data, Σ NBI `core_sources` `torque_tor` within one tick of `time` |
-| `ech` | MW | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.ec_launchers.beam[].power_launched` (W) / 1e6, window mean |
-| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `replay_dd.gas_injection.valve[]` (else `dd`) named `GASA..GASE`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
+| `ech` | MW | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.pulse_schedule.ec.beam[].power_launched.reference` (W) / 1e6, window mean; without EC in the pulse schedule Σ `dd.ec_launchers.beam[].power_launched` |
+| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.pulse_schedule.density_control.valve[]` named `GASA..GASE`, `flow_rate.reference`; without scheduled flows `dd.gas_injection.valve[]`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
 | `bt` | T (signed) | `dd.equilibrium.vacuum_toroidal_field.b0` at `time` | same |
 """
-function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float64, period::Float64,
-                                       replay_dd::Union{Nothing,IMAS.DD}=nothing)
+function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float64, period::Float64)
     vals = Dict{String,Float64}()
     aux = getfield(dd, :_aux)
 
@@ -669,10 +668,23 @@ function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float6
             found && _set!("pinj", Pnbi / 1e6)
         end
 
-        # ech — total EC power from ec_launchers (W -> MW)
-        if !isempty(dd.ec_launchers.beam)
-            Pech = 0.0
-            found = false
+        # ech — total EC power (W -> MW): the scheduled launched power, as for the beams; without EC in the pulse
+        # schedule the launched power in ec_launchers (in a time-dependent simulation the EC actor writes that one
+        # at each step from the pulse schedule, smoothed and clipped)
+        ps_ec = dd.pulse_schedule.ec
+        Pech = 0.0
+        found = false
+        if !ismissing(ps_ec, :time) && !isempty(ps_ec.time)
+            for beam in ps_ec.beam
+                if !ismissing(beam.power_launched, :reference) && !isempty(beam.power_launched.reference)
+                    v = _window_mean(ps_ec.time, beam.power_launched.reference)
+                    v === nothing && continue
+                    Pech += v
+                    found = true
+                end
+            end
+        end
+        if !found
             for beam in dd.ec_launchers.beam
                 if !ismissing(beam, :power_launched) && !isempty(beam.power_launched.time)
                     v = _window_mean(beam.power_launched.time, beam.power_launched.data)
@@ -681,16 +693,26 @@ function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float6
                     found = true
                 end
             end
-            found && _set!("ech", Pech / 1e6)
         end
+        found && _set!("ech", max(0.0, Pech) / 1e6)      # a measured schedule has noise around zero
 
-        # gasa..gase_cal — gas_injection valves (IMAS Pa·m³/s -> Torr·L/s), when the loader provides them.
-        # From the replay dd when it carries them: a time-dependent simulation trims every time series of `dd`
-        # but the pulse schedule to its start time, and no actor evolves the valves, so in `dd` each flow would
-        # be held at its value at the start of the simulation for the whole run.
-        valves = (replay_dd !== nothing && !isempty(replay_dd.gas_injection.valve)) ? replay_dd.gas_injection.valve : dd.gas_injection.valve
-        if !isempty(valves)
-            for valve in valves
+        # gasa..gase_cal — gas valve flows (IMAS Pa·m³/s -> Torr·L/s), when the loader provides them.
+        # From the pulse schedule when it carries them, as for the beam power: a time-dependent simulation trims
+        # every time series of `dd` but the pulse schedule to its start time, and no actor evolves the valves, so
+        # `dd.gas_injection` would hold each flow at its value at the start of the simulation for the whole run.
+        dc = dd.pulse_schedule.density_control
+        scheduled = !ismissing(dc, :time) && any(!ismissing(valve.flow_rate, :reference) && !isempty(valve.flow_rate.reference) for valve in dc.valve)
+        if scheduled
+            for valve in dc.valve
+                (ismissing(valve, :name) || ismissing(valve.flow_rate, :reference)) && continue
+                m = match(r"^GAS([A-E])", uppercase(strip(valve.name)))
+                m === nothing && continue
+                v = _window_mean(dc.time, valve.flow_rate.reference)
+                v === nothing && continue
+                _set!("gas$(lowercase(m.captures[1]))_cal", v / PA_M3_PER_TORR_L)
+            end
+        else
+            for valve in dd.gas_injection.valve
                 m = match(r"^GAS([A-E])", uppercase(strip(valve.name)))
                 m === nothing && continue
                 if !ismissing(valve.flow_rate, :data) && !isempty(valve.flow_rate.data)
@@ -798,10 +820,10 @@ standard IMAS fields (no ZMQ required).
 |---|---|---|---|
 | `pinj` | MW | `dd._aux[:zmq_Pnbi]` (W) / 1e6 | Σ `dd.pulse_schedule.nbi.unit[].power.reference` (W) / 1e6 |
 | `tinj` | N·m | Σ `dd._aux[:zmq_tinj_per_beam]` (measured, from GSLite wire; fallbacks: model `torque_tor`, then the beam geometry) | injected torque from the beam geometry, Σ `dd.nbi.unit[]` Σ_k 2 P_k R_tang / v_k × direction over the energy components (window mean of the launched power); without beam data, Σ `dd.core_sources` NBI (`identifier.index == 2`) `global_quantities` `torque_tor` at `time` (within one tick) |
-| `ech_total` | MW † | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.ec_launchers.beam[].power_launched` (W) / 1e6 |
+| `ech_total` | MW † | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.pulse_schedule.ec.beam[].power_launched.reference` (W) / 1e6; without EC in the pulse schedule Σ `dd.ec_launchers.beam[].power_launched` |
 | `f1a..f9b` | A | `dd._aux[:zmq_I_coil][7..24]` (PCF1A..PCF9B) | `replay_dd.pf_active.coil` (else `dd`) named `F1A..F9B`, `current` as stored (the IMAS per-turn current is the PTDATA signal; see the convention note) |
 | `ecoila`, `ecoilb` | A | `dd._aux[:zmq_I_coil][1]`, `[4]` (PCECOILA, PCECOILB) | `replay_dd.pf_active.coil` (else `dd`) named `ECOILA`, `ECOILB`, as stored |
-| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `replay_dd.gas_injection.valve[]` (else `dd`) named `GASA..GASE`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
+| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.pulse_schedule.density_control.valve[]` named `GASA..GASE`, `flow_rate.reference`; without scheduled flows `dd.gas_injection.valve[]`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
 | `bt` | T (signed) | `dd.equilibrium.vacuum_toroidal_field.b0` at `time` | same |
 
 `I_coil` is the 24-element PCS coil-current vector (PCECOILA, PCE89DN, PCE567UP,
@@ -846,7 +868,7 @@ function build_fuse29_actuators(nn::Fuse29NN, dd::IMAS.DD; source::Symbol=:zmq, 
     end
 
     # heating, torque, fuelling and field: shared with fuse_efit (`ech` is fuse29's `ech_total`)
-    for (name, value) in _pedestal_nn_common_actuators(dd; source, time, period=nn.period_s, replay_dd)
+    for (name, value) in _pedestal_nn_common_actuators(dd; source, time, period=nn.period_s)
         _set!(name == "ech" ? "ech_total" : name, value)
     end
 

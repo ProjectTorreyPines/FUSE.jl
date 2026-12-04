@@ -511,7 +511,7 @@ Actuators (`source`, as for fuse29; see [`_pedestal_nn_common_actuators`](@ref))
 |---|---|---|---|
 | `pinj` | MW | `dd._aux[:zmq_Pnbi]` / 1e6 | Σ `dd.pulse_schedule.nbi.unit[].power.reference` / 1e6; 0 when the dd has no beams |
 | `tinj` | N·m | Σ `dd._aux[:zmq_tinj_per_beam]` | NBI `core_sources` torque, else the beam-geometry estimate; 0 when the dd has no beams |
-| `ech_mw` | MW | `dd._aux[:zmq_Pech]` / 1e6 | Σ `dd.ec_launchers.beam[].power_launched` / 1e6; 0 when the dd has no launchers |
+| `ech_mw` | MW | `dd._aux[:zmq_Pech]` / 1e6 | Σ `dd.pulse_schedule.ec.beam[].power_launched.reference` / 1e6, else Σ `dd.ec_launchers.beam[].power_launched` / 1e6; 0 when the dd has neither |
 | `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.gas_injection.valve[]` `GASA..GASE` |
 | `bt` | T (signed) | `dd.equilibrium.vacuum_toroidal_field.b0` | same |
 
@@ -552,7 +552,7 @@ function build_fuse_efit_inputs(nn::FuseEfitNN, dd::IMAS.DD; source::Symbol=:zmq
     _flag!(name::AbstractString, on::Bool) = (indicators[findfirst(==(name), nn.indicator_names)] = on ? 1.0f0 : 0.0f0)
 
     # -- heating, torque, fuelling, field --
-    common = _pedestal_nn_common_actuators(dd; source, time, period, replay_dd)
+    common = _pedestal_nn_common_actuators(dd; source, time, period)
     for (name, value) in common
         _set!(name == "ech" ? "ech_mw" : name, value)
     end
