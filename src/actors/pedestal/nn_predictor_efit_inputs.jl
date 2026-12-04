@@ -636,7 +636,7 @@ function pedestal_nn_record!(aux, model::Symbol, input_names, indicator_names, h
     if !isempty(h.time) && abs(time - h.time[end]) <= 1e-9
         # repeated evaluation of the same host step; a zero-order-hold call (n_ticks == 0) keeps the inputs of the tick it holds
         n_ticks == 0 || (h.inputs[end] = Float32.(inputs); h.indicators[end] = Float32.(indicators))
-        h.predictions[end] = Float32.(pred)
+        h.predictions[end] = _nn_float32.(pred)
         h.is_h_mode[end] = is_h_mode
         h.n_ticks[end] = n_ticks
     else
@@ -644,7 +644,7 @@ function pedestal_nn_record!(aux, model::Symbol, input_names, indicator_names, h
         push!(h.time, time)
         push!(h.inputs, held ? copy(h.inputs[end]) : Float32.(inputs))
         push!(h.indicators, held ? copy(h.indicators[end]) : Float32.(indicators))
-        push!(h.predictions, Float32.(pred))
+        push!(h.predictions, _nn_float32.(pred))
         push!(h.is_h_mode, is_h_mode)
         push!(h.n_ticks, n_ticks)
     end

@@ -78,7 +78,7 @@ end
 function ActorFINN(dd::IMAS.DD{D}, par::FUSEparameters__ActorFINN{P}, act::ParametersAllActors{P}; kw...) where {D<:Real,P<:Real}
     logging_actor_init(ActorFINN)
     par = OverrideParameters(par; kw...)
-    empty_results = (RLTS_1=Float64[], RLTS_2=Float64[], RLNS_1=Float64[], VEXB_SHEAR=Float64[], rho=Float64[])
+    empty_results = (RLTS_1=D[], RLTS_2=D[], RLNS_1=D[], VEXB_SHEAR=D[], rho=Float64[])
     # Build a placeholder ActorReplay so the parent struct can be constructed,
     # then reassign with the parent-actor reference so dispatch reaches
     # `_step(::ActorReplay, ::ActorFINN, ::IMAS.DD)` (mirrors ActorFluxMatcher).
@@ -163,7 +163,7 @@ function _finalize(actor::ActorFINN)
     if hasproperty(input_tglfs, :tglfs)
         input_tglfs = input_tglfs.tglfs
     end
-    drmindx = [Float64(input_tglfs[i].DRMINDX_LOC) for i in eachindex(rho_transport)]
+    drmindx = [input_tglfs[i].DRMINDX_LOC for i in eachindex(rho_transport)]
 
     # Convert TGLF gradients to z-profiles (inverse scale lengths in rho-space)
     # RLTS_1 = -(a/Te)*dTe/dr  and  z = (1/Te)*dTe/drho = -RLTS * DRMINDX_LOC
@@ -222,8 +222,8 @@ function _finalize(actor::ActorFINN)
         cp_gridpoints = [IMAS.argmin_abs(rho, rho_x) for rho_x in rho_transport]
         Te_transport = cp1d.electrons.temperature[cp_gridpoints]
         c_s = GACODE.c_s.(Te_transport)
-        q_loc = [Float64(input_tglfs[i].Q_LOC) for i in eachindex(rho_transport)]
-        rmin_loc = [Float64(input_tglfs[i].RMIN_LOC) for i in eachindex(rho_transport)]
+        q_loc = [input_tglfs[i].Q_LOC for i in eachindex(rho_transport)]
+        rmin_loc = [input_tglfs[i].RMIN_LOC for i in eachindex(rho_transport)]
 
         dw_drho = @. res.VEXB_SHEAR * q_loc / (a_cm * rmin_loc) * c_s * drmindx
 
