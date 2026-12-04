@@ -29,6 +29,7 @@ else
     include("runtests_pedestal_lh_power_model.jl")
     include("runtests_pedestal_nn_live_inputs.jl")
     include("runtests_fit_time_average.jl")
+    include("runtests_finn_relax.jl")
 
     include("runtests_cases.jl")
 
