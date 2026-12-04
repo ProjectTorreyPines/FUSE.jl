@@ -38,6 +38,7 @@ Base.@kwdef mutable struct FUSEparameters__ParametersStudyPostdictive{T<:Real} <
     ida_lite_filter_dir::Entry{String} = Entry{String}("-", "Directory of <shot>/ida_lite_filtering_provenance.json, whose bad slices are dropped (missing: none)"; default=missing)
     ida_lite_allow_zipfit_base::Entry{Bool} = Entry{Bool}("-", "Replay IDA-lite on a shot whose profiles fell back to ZIPFIT (< 5 CER channels) on the ZIPFIT time basis, instead of interpolating them to a slice per step"; default=false)
     kw_ida_lite::Entry{Dict{Symbol,Any}} = Entry{Dict{Symbol,Any}}("-", "Keyword arguments passed to apply_ida_lite_profiles!"; default=Dict{Symbol,Any}())
+    nbi_power_weighted_fractions::Entry{Bool} = Entry{Bool}("-", "DIII-D: beam component fractions power-weighted over the simulated window and used by ActorSimpleNB (sets its power_fractions to :beam_power_fraction; false: per-component maximum over the shot, read by ActorSimpleNB only if that switch is set; other devices: ignored)"; default=true)
     drop_bad_time_slices::Entry{Bool} =
         Entry{Bool}("-", "Drop the experimental time slices that cannot be used, and survive a single failed step of the run, instead of failing the shot " *
                          "(the case must support `bad_time_slices`, e.g. :D3D); what was dropped and why goes to bad_time_slices.json"; default=false)
@@ -107,7 +108,7 @@ function run_postdictive_case(study::StudyPostdictive, shot::Int; kw_case_parame
             filter_json = ismissing(ida_lite_filter_dir) ? "" : joinpath(ida_lite_filter_dir, string(shot), "ida_lite_filtering_provenance.json")
             bad_times = isfile(filter_json) ? ida_lite_bad_times(filter_json) : Float64[]
             run_postdictive_case(device, shot; savedir, sty.reconstruction, sty.verbose, start_time, end_time, sty.δt, sty.δt_exact, qed_δt,
-                sty.qmin_desired, sty.sawteeth_period, sty.drop_bad_time_slices, act_overrides=study.act, ida_lite_path, ida_lite_bad_times=bad_times, sty.ida_lite_allow_zipfit_base, sty.kw_ida_lite, kw_case_parameters)
+                sty.qmin_desired, sty.sawteeth_period, sty.nbi_power_weighted_fractions, sty.drop_bad_time_slices, act_overrides=study.act, ida_lite_path, ida_lite_bad_times=bad_times, sty.ida_lite_allow_zipfit_base, sty.kw_ida_lite, kw_case_parameters)
         end
     end
 end
@@ -150,6 +151,7 @@ function _run_postdictive_case!(
     qed_δt::Union{Float64,Missing}=missing,
     qmin_desired::Float64=1.0,
     sawteeth_period::Float64=0.25,
+    nbi_power_weighted_fractions::Bool=true,
     act_overrides::Union{Nothing,ParametersAllActors}=nothing,
     ida_lite_path::Union{String,Missing}=missing,
     ida_lite_bad_times::AbstractVector{<:Real}=Float64[],
@@ -189,10 +191,14 @@ function _run_postdictive_case!(
         return (; t0=start, Nt=steps, Δt=δt_exact ? steps * δt : stop - start)
     end
 
-    # IDA-lite replay follows the time window: redone if init_dropping_bad_start! moves the start
+    # the time window and what follows from it, redone if init_dropping_bad_start! moves the start
     ida = nothing
     function prepare()
         (; t0, Nt, Δt) = time_window()
+        if nbi_power_weighted_fractions && device === :D3D
+            # also switches ActorSimpleNB to these fractions (study.act, applied later, can still override)
+            d3d_nbi_power_weighted_fractions!(ini, act, t0, t0 + Δt)
+        end
         ida = nothing
         if !ismissing(ida_lite_path)
             @assert device === :D3D "IDA-lite profiles are DIII-D only"

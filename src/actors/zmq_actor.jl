@@ -162,6 +162,13 @@ end
 #  Receive from GSLite    #
 #= ===================== =#
 
+# mean of a launched power trace over (t_prev, t_now]; the value at t_now when the interval holds no sample
+function _ec_power_mean(t::AbstractVector, y::AbstractVector, t_prev::Float64, t_now::Float64)
+    idx = findall(τ -> t_prev < τ <= t_now, t)
+    isempty(idx) && return IMAS.interp1d(t, y, :constant)(t_now)
+    return sum(y[idx]) / length(idx)
+end
+
 """
     receive!(actor::ActorZMQ)
 
@@ -696,9 +703,10 @@ function receive!(actor::ActorZMQ)
         push!(aux[:zmq_Pohm].values, Pohm)
     end
 
-    # Pnbi: sum of per-beam injected power from GSLite (available from first step)
+    # Pnbi: sum of per-beam injected power from GSLite (available from first step), each beam limited to the same
+    # physical range as the values written to pulse_schedule.nbi above
     if !isempty(msg.pinj_per_beam)
-        Pnbi = sum(msg.pinj_per_beam)
+        Pnbi = sum(clamp(isfinite(pk) ? pk : 0.0, 0.0, 5e6) for pk in msg.pinj_per_beam)
         if :zmq_Pnbi ∉ keys(aux)
             aux[:zmq_Pnbi] = (times=Float64[], values=Float64[])
         end
@@ -706,12 +714,11 @@ function receive!(actor::ActorZMQ)
         push!(aux[:zmq_Pnbi].values, Pnbi)
     end
 
-    # Pech: sum of launched EC power from dd.ec_launchers (no profile calculation needed)
+    # Pech: sum of launched EC power from dd.ec_launchers (no profile calculation needed), as the mean since the
+    # previous exchange: a sample at the exchange time alone misses a modulated source
     if !isempty(dd.ec_launchers.beam)
-        Pech = sum(
-            IMAS.interp1d(beam.power_launched.time, beam.power_launched.data, :constant)(dd.global_time)
-            for beam in dd.ec_launchers.beam
-        )
+        t_prev = haskey(aux, :zmq_Pech) && !isempty(aux[:zmq_Pech].times) ? aux[:zmq_Pech].times[end] : dd.global_time
+        Pech = sum(_ec_power_mean(beam.power_launched.time, beam.power_launched.data, t_prev, dd.global_time) for beam in dd.ec_launchers.beam)
         if :zmq_Pech ∉ keys(aux)
             aux[:zmq_Pech] = (times=Float64[], values=Float64[])
         end

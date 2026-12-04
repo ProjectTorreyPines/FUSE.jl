@@ -416,9 +416,9 @@ function pedestal_density_tanh(dd::IMAS.DD, par::OverrideParameters{P,FUSEparame
         @assert nn_prediction !== nothing "ne_from=:nn_predictor requires nn_prediction (call pedestal_nn_predict! first)"
         # the predictors' `ne` is the electron density AT rho_tor = nn_prediction.rho_ref (0.85),
         # valid in every regime — pin the profile there rather than at rho=0.9.
-        ne_ped = Float64(nn_prediction.ne) * 1e19 * density_factor
+        ne_ped = _nn_float64(nn_prediction.ne) * 1e19 * density_factor
         rho_pin = nn_prediction.rho_ref
-        @info "ActorPedestal: nn_predictor ne(ρ=$(rho_pin)) = $(round(nn_prediction.ne * density_factor; digits=3)) x 10^19 m^-3"
+        @info "ActorPedestal: nn_predictor ne(ρ=$(rho_pin)) = $(round(IMAS.force_float64(nn_prediction.ne) * density_factor; digits=3)) x 10^19 m^-3"
     else
         ne_ped = IMAS.get_from(dd, Val(:ne_ped), par.ne_from, rho09) * density_factor
         rho_pin = rho09
@@ -595,6 +595,19 @@ function _nn_aux_value_at(aux, key::Symbol, time::Float64)
     return rec.values[idx]
 end
 
+# Mean of the samples of such a record over the tick interval (time - period, time], the same convention as
+# `_nn_window_mean` for the `:dd` source; the latest causal sample when the interval holds none (a host that
+# exchanges less often than once per tick). One sample per tick gives that sample.
+function _nn_aux_window_mean(aux, key::Symbol, time::Float64, period::Float64)
+    haskey(aux, key) || return nothing
+    rec = aux[key]
+    (hasproperty(rec, :times) && hasproperty(rec, :values)) || return nothing
+    isempty(rec.times) && return nothing
+    idx = findall(τ -> time - period + 1e-9 < τ <= time + 1e-9, rec.times)
+    isempty(idx) && return _nn_aux_value_at(aux, key, time)
+    return sum(rec.values[idx]) / length(idx)
+end
+
 function _nn_interp_at(t::AbstractVector, y::AbstractVector, time::Float64, scheme::Symbol)
     (isempty(t) || length(t) != length(y)) && return nothing
     length(t) == 1 && return y[1]
@@ -636,18 +649,18 @@ source appear in the result:
 |---|---|---|---|
 | `pinj` | MW | `dd._aux[:zmq_Pnbi]` (W) / 1e6 | Σ `dd.pulse_schedule.nbi.unit[].power.reference` (W) / 1e6, window mean |
 | `tinj` | N·m | Σ `dd._aux[:zmq_tinj_per_beam]`; else Σ NBI `core_sources` `torque_tor` within one tick of `time`; else the beam geometry as `:dd` | injected torque from the beam geometry, Σ `dd.nbi.unit[]` Σ_k 2 P_k R_tang / v_k × direction over the energy components (window mean of the launched power); without beam data, Σ NBI `core_sources` `torque_tor` within one tick of `time` |
-| `ech` | MW | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.ec_launchers.beam[].power_launched` (W) / 1e6, window mean |
-| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.gas_injection.valve[]` named `GASA..GASE`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
+| `ech` | MW | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.pulse_schedule.ec.beam[].power_launched.reference` (W) / 1e6, window mean; without EC in the pulse schedule Σ `dd.ec_launchers.beam[].power_launched` |
+| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.pulse_schedule.density_control.valve[]` named `GASA..GASE`, `flow_rate.reference`; without scheduled flows `dd.gas_injection.valve[]`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
 | `bt` | T (signed) | `dd.equilibrium.vacuum_toroidal_field.b0` at `time` | same |
 """
 function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float64, period::Float64)
-    vals = Dict{String,Float64}()
+    vals = Dict{String,eltype(dd)}()   # dual numbers of a dual dd keep their derivatives
     aux = getfield(dd, :_aux)
 
     function _set!(name::AbstractString, value)
         value === nothing && return
         isfinite(value) || return
-        vals[name] = Float64(value)
+        vals[name] = value
         return
     end
     _window_mean(t, y) = _nn_window_mean(t, y, time, period)
@@ -668,10 +681,23 @@ function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float6
             found && _set!("pinj", Pnbi / 1e6)
         end
 
-        # ech — total EC power from ec_launchers (W -> MW)
-        if !isempty(dd.ec_launchers.beam)
-            Pech = 0.0
-            found = false
+        # ech — total EC power (W -> MW): the scheduled launched power, as for the beams; without EC in the pulse
+        # schedule the launched power in ec_launchers (in a time-dependent simulation the EC actor writes that one
+        # at each step from the pulse schedule, smoothed and clipped)
+        ps_ec = dd.pulse_schedule.ec
+        Pech = 0.0
+        found = false
+        if !ismissing(ps_ec, :time) && !isempty(ps_ec.time)
+            for beam in ps_ec.beam
+                if !ismissing(beam.power_launched, :reference) && !isempty(beam.power_launched.reference)
+                    v = _window_mean(ps_ec.time, beam.power_launched.reference)
+                    v === nothing && continue
+                    Pech += v
+                    found = true
+                end
+            end
+        end
+        if !found
             for beam in dd.ec_launchers.beam
                 if !ismissing(beam, :power_launched) && !isempty(beam.power_launched.time)
                     v = _window_mean(beam.power_launched.time, beam.power_launched.data)
@@ -680,11 +706,25 @@ function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float6
                     found = true
                 end
             end
-            found && _set!("ech", Pech / 1e6)
         end
+        found && _set!("ech", max(0.0, Pech) / 1e6)      # a measured schedule has noise around zero
 
-        # gasa..gase_cal — gas_injection valves (IMAS Pa·m³/s -> Torr·L/s), when the loader provides them
-        if !isempty(dd.gas_injection.valve)
+        # gasa..gase_cal — gas valve flows (IMAS Pa·m³/s -> Torr·L/s), when the loader provides them.
+        # From the pulse schedule when it carries them, as for the beam power: a time-dependent simulation trims
+        # every time series of `dd` but the pulse schedule to its start time, and no actor evolves the valves, so
+        # `dd.gas_injection` would hold each flow at its value at the start of the simulation for the whole run.
+        dc = dd.pulse_schedule.density_control
+        scheduled = !ismissing(dc, :time) && any(!ismissing(valve.flow_rate, :reference) && !isempty(valve.flow_rate.reference) for valve in dc.valve)
+        if scheduled
+            for valve in dc.valve
+                (ismissing(valve, :name) || ismissing(valve.flow_rate, :reference)) && continue
+                m = match(r"^GAS([A-E])", uppercase(strip(valve.name)))
+                m === nothing && continue
+                v = _window_mean(dc.time, valve.flow_rate.reference)
+                v === nothing && continue
+                _set!("gas$(lowercase(m.captures[1]))_cal", v / PA_M3_PER_TORR_L)
+            end
+        else
             for valve in dd.gas_injection.valve
                 m = match(r"^GAS([A-E])", uppercase(strip(valve.name)))
                 m === nothing && continue
@@ -697,12 +737,14 @@ function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float6
         end
 
     elseif source == :zmq
-        let v = _nn_aux_value_at(aux, :zmq_Pnbi, time); v === nothing || _set!("pinj", v / 1e6); end
-        let v = _nn_aux_value_at(aux, :zmq_Pech, time); v === nothing || _set!("ech", v / 1e6); end
+        # means over the tick, as for the `:dd` source and as in the training data: a sample taken at the
+        # exchange time alone can sit on the same phase of a modulated source at every tick
+        let v = _nn_aux_window_mean(aux, :zmq_Pnbi, time, period); v === nothing || _set!("pinj", v / 1e6); end
+        let v = _nn_aux_window_mean(aux, :zmq_Pech, time, period); v === nothing || _set!("ech", v / 1e6); end
         for (k, name) in zip(
                 (:zmq_gasa_cal, :zmq_gasb_cal, :zmq_gasc_cal, :zmq_gasd_cal, :zmq_gase_cal),
                 ("gasa_cal",    "gasb_cal",    "gasc_cal",    "gasd_cal",    "gase_cal"))
-            v = _nn_aux_value_at(aux, k, time)
+            v = _nn_aux_window_mean(aux, k, time, period)
             v === nothing || _set!(name, v)
         end
 
@@ -721,7 +763,7 @@ function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float6
     # consistent, and only this NN input is pinned to the injected torque.
     tinj_set = false
     if source == :zmq
-        let v = _nn_aux_value_at(aux, :zmq_tinj_per_beam, time)
+        let v = _nn_aux_window_mean(aux, :zmq_tinj_per_beam, time, period)
             if v !== nothing
                 _set!("tinj", sum(v))
                 tinj_set = true
@@ -786,17 +828,17 @@ authors' recommended stand-in; the mean vector is jointly unphysical and zeros
 put the coil channels several sigma out) and their `live` flag stays `false`.
 
 `source = :zmq` reads the live GSLite signals stored in `dd._aux` by
-`ActorZMQ.receive!` (latest causal sample at `time`); `source = :dd` reads
+`ActorZMQ.receive!` (mean of the samples in the tick ending at `time`, else the latest causal sample); `source = :dd` reads
 standard IMAS fields (no ZMQ required).
 
 | channel | units | `:zmq` | `:dd` |
 |---|---|---|---|
 | `pinj` | MW | `dd._aux[:zmq_Pnbi]` (W) / 1e6 | Σ `dd.pulse_schedule.nbi.unit[].power.reference` (W) / 1e6 |
 | `tinj` | N·m | Σ `dd._aux[:zmq_tinj_per_beam]` (measured, from GSLite wire; fallbacks: model `torque_tor`, then the beam geometry) | injected torque from the beam geometry, Σ `dd.nbi.unit[]` Σ_k 2 P_k R_tang / v_k × direction over the energy components (window mean of the launched power); without beam data, Σ `dd.core_sources` NBI (`identifier.index == 2`) `global_quantities` `torque_tor` at `time` (within one tick) |
-| `ech_total` | MW † | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.ec_launchers.beam[].power_launched` (W) / 1e6 |
+| `ech_total` | MW † | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.pulse_schedule.ec.beam[].power_launched.reference` (W) / 1e6; without EC in the pulse schedule Σ `dd.ec_launchers.beam[].power_launched` |
 | `f1a..f9b` | A | `dd._aux[:zmq_I_coil][7..24]` (PCF1A..PCF9B) | `replay_dd.pf_active.coil` (else `dd`) named `F1A..F9B`, `current` as stored (the IMAS per-turn current is the PTDATA signal; see the convention note) |
 | `ecoila`, `ecoilb` | A | `dd._aux[:zmq_I_coil][1]`, `[4]` (PCECOILA, PCECOILB) | `replay_dd.pf_active.coil` (else `dd`) named `ECOILA`, `ECOILB`, as stored |
-| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.gas_injection.valve[]` named `GASA..GASE`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
+| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.pulse_schedule.density_control.valve[]` named `GASA..GASE`, `flow_rate.reference`; without scheduled flows `dd.gas_injection.valve[]`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
 | `bt` | T (signed) | `dd.equilibrium.vacuum_toroidal_field.b0` at `time` | same |
 
 `I_coil` is the 24-element PCS coil-current vector (PCECOILA, PCE89DN, PCE567UP,
@@ -827,6 +869,9 @@ currents, 14 % / 58 % with the divided ones.
 function build_fuse29_actuators(nn::Fuse29NN, dd::IMAS.DD; source::Symbol=:zmq, time::Float64=dd.global_time,
                                 replay_dd::Union{Nothing,IMAS.DD}=nothing)
     u = fuse29_median_actuators(nn)
+    if eltype(dd) <: ForwardDiff.Dual
+        u = convert(Vector{eltype(dd)}, u)   # the actuators keep their derivatives; `fuse29_step` then runs the Julia graph
+    end
     live = falses(FUSE29_N_ACTUATORS)
     aux = getfield(dd, :_aux)
 
@@ -835,7 +880,7 @@ function build_fuse29_actuators(nn::Fuse29NN, dd::IMAS.DD; source::Symbol=:zmq, 
         isfinite(value) || return
         idx = findfirst(==(name), nn.actuator_names)
         idx === nothing && error("build_fuse29_actuators: channel \"$name\" is not in the bundle contract")
-        u[idx] = Float32(value)
+        u[idx] = value
         live[idx] = true
         return
     end
@@ -964,9 +1009,10 @@ function fuse29_predict!(actor::ActorPedestal)
         # switches to the wire at hand-off.
         src = t < handoff - eps ? :dd : par.fpe_source
         u, live = build_fuse29_actuators(nn, dd; source=src, time=t, replay_dd)
+        u_values = eltype(u) <: ForwardDiff.Dual ? IMAS.force_float64.(u) : u
         if !tr.units_checked && src == par.fpe_source
             tr.units_checked = true
-            for w in fuse29_check_units(nn, u)
+            for w in fuse29_check_units(nn, u_values)
                 @warn "ActorPedestal: fuse29 unit check — $w"
             end
             missing_ch = [String(name) for (name, l) in zip(nn.actuator_names, live) if !l]
@@ -974,9 +1020,9 @@ function fuse29_predict!(actor::ActorPedestal)
                 @warn "ActorPedestal: fuse29 channels with no `$(par.fpe_source)` source, held at the training median: $(join(missing_ch, ", "))"
             end
         end
-        exc = fuse29_in_distribution(nn, u)
+        exc = fuse29_in_distribution(nn, u_values)
         isempty(exc) || @debug "ActorPedestal: fuse29 actuators outside training p1..p99 at t=$t s" excursions = exc
-        last_u .= u
+        last_u .= u_values
         return u
     end
 
@@ -1028,7 +1074,7 @@ function pedestal_nn_apply!(actor::ActorPedestal)
     # stays consistent with the post-ped_actor profiles.
     Ti_over_Te = ti_te_ratio(cp1d, par.T_ratio_pedestal, par.rho_nml, par.rho_ped)
 
-    function _apply_edge(profile::AbstractVector, value_eV::Float64, sep::Float64)
+    function _apply_edge(profile::AbstractVector, value_eV::Real, sep::Real)
         prof = copy(profile)
         prof[end] = sep
         if is_h_mode
@@ -1076,7 +1122,7 @@ function pedestal_nn_apply!(actor::ActorPedestal)
         if any_ion_rot
             IMAS.ωtor2sonic!(cp1d)
         end
-        @info "ActorPedestal: nn_predictor T_rot(ρ=$(rho_ref)) = $(round(T_rot_krads; digits=3)) krad/s"
+        @info "ActorPedestal: nn_predictor T_rot(ρ=$(rho_ref)) = $(round(IMAS.force_float64(T_rot_krads); digits=3)) krad/s"
     end
 
     return actor

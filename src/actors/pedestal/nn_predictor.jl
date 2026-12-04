@@ -41,7 +41,9 @@ const PEDESTAL_NN_HF_REVISION_ENV = "FUSE_PEDESTAL_NN_HF_REVISION"
 const PEDESTAL_NN_SEED_ENV = "FUSE_PEDESTAL_NN_SEED"
 
 const PEDESTAL_NN_HF_REPO_DEFAULT = "SCS-Lab/FUSE29-Pedestal-model"
-const PEDESTAL_NN_HF_REVISION_DEFAULT = "main"
+# Pinned to the commit that holds the fuse29 bundle: the repository's `main` has moved on to a successor model
+# and no longer serves these files.
+const PEDESTAL_NN_HF_REVISION_DEFAULT = "39d7e43599eeef90cfb0dee1ddfafa6649e21272"
 const PEDESTAL_NN_DEFAULT_SEED = 0
 # default hysteretic H-mode gate of fuse29 (docs/GATING.md, docs/DIGITAL_TWIN.md §6 of the model)
 const FUSE29_HMODE_ENTER = 0.7
@@ -130,10 +132,13 @@ column-major arrays with the ONNX dimensions **reversed** (`conv` is
 the buffer ORT wants, so a tick costs no `permutedims` of the ~3 MB state — the
 generic ONNXRunTime.jl path permutes it on the way in and out and was ~50x
 slower than the graph itself.
+
+The element type is `Float32` for the ONNX graphs. With dual-number inputs the state carries the derivatives of the
+whole history, and the Julia graph (`fuse29_graph_step`) advances it.
 """
-struct PedestalNNState
-    conv::Array{Float32,4}
-    ssm::Array{Float32,5}
+struct PedestalNNState{T<:Real}
+    conv::Array{T,4}
+    ssm::Array{T,5}
 end
 Base.copy(s::PedestalNNState) = PedestalNNState(copy(s.conv), copy(s.ssm))
 
@@ -207,7 +212,7 @@ trying to write into the mount.
 # Container build usage (eager, pre-baked)
 
 ```
-ARG PEDESTAL_NN_HF_REVISION=main
+ARG PEDESTAL_NN_HF_REVISION=39d7e43599eeef90cfb0dee1ddfafa6649e21272
 ENV FUSE_PEDESTAL_NN_DIR=/opt/fuse29/artifacts
 RUN julia --project=\$FUSE_DIR -e \\
     'using FUSE; FUSE.download_pedestal_nn!(ENV["FUSE_PEDESTAL_NN_DIR"]; revision=ENV["PEDESTAL_NN_HF_REVISION"])'
@@ -468,7 +473,8 @@ committed state any number of times.
 Goes through the ONNX Runtime C API directly with the state in ORT's native
 layout (see [`Fuse29State`](@ref)); ~5 ms per tick on one core.
 """
-function fuse29_step(nn::Fuse29NN, u::AbstractVector{<:Real}, s::Fuse29State)
+function fuse29_step(nn::Fuse29NN, u::AbstractVector{<:Real}, s::PedestalNNState{Float32})
+    eltype(u) <: ForwardDiff.Dual && return fuse29_step(nn, u, PedestalNNState{eltype(u)}(s.conv, s.ssm))
     length(u) == FUSE29_N_ACTUATORS || error("fuse29_step: expected $(FUSE29_N_ACTUATORS) actuators, got $(length(u))")
     all(isfinite, u) || error("fuse29_step: non-finite actuator value(s): $(collect(zip(FUSE29_ACTUATOR_NAMES, u))[.!isfinite.(u)])")
     sess = nn.step
@@ -489,6 +495,15 @@ function fuse29_step(nn::Fuse29NN, u::AbstractVector{<:Real}, s::Fuse29State)
     return pred, Fuse29State(conv, ssm)
 end
 
+# Dual numbers (in the actuators or already in the state): the Julia graph, with weights of the value type of the duals
+function fuse29_step(nn::Fuse29NN, u::AbstractVector{<:Real}, s::PedestalNNState{D}) where {D<:ForwardDiff.Dual}
+    length(u) == FUSE29_N_ACTUATORS || error("fuse29_step: expected $(FUSE29_N_ACTUATORS) actuators, got $(length(u))")
+    all(isfinite, u) || error("fuse29_step: non-finite actuator value(s): $(collect(zip(FUSE29_ACTUATOR_NAMES, u))[.!isfinite.(u)])")
+    # the values of the actuators rounded to Float32, as the ONNX graph sees them
+    u32 = [x + (Float32(IMAS.force_float64(x)) - IMAS.force_float64(x)) for x in u]
+    return fuse29_graph_step(fuse29_graph(nn, ForwardDiff.valtype(D)), u32, s)
+end
+
 """
     fuse29_rollout(nn::Fuse29NN, U::AbstractMatrix{<:Real}) -> Matrix{Float32}
 
@@ -498,10 +513,10 @@ state. Returns `(K, 9)`. No length limit.
 function fuse29_rollout(nn::Fuse29NN, U::AbstractMatrix{<:Real})
     size(U, 2) == FUSE29_N_ACTUATORS || error("fuse29_rollout: expected (K, $(FUSE29_N_ACTUATORS)), got $(size(U))")
     K = size(U, 1)
-    out = Matrix{Float32}(undef, K, FUSE29_N_HEADS)
+    out = Matrix{eltype(U) <: ForwardDiff.Dual ? eltype(U) : Float32}(undef, K, FUSE29_N_HEADS)
     s = fuse29_init_state(nn)
     for k in 1:K
-        pred, s = fuse29_step(nn, @view(U[k, :]), s)
+        pred, s = fuse29_step(nn, U[k, :], s)
         out[k, :] .= pred
     end
     return out
@@ -517,6 +532,7 @@ causal); `K > nn.seq_len` is an error — use [`fuse29_rollout`](@ref).
 function fuse29_sequence(nn::Fuse29NN, U::AbstractMatrix{<:Real})
     size(U, 2) == FUSE29_N_ACTUATORS || error("fuse29_sequence: expected (K, $(FUSE29_N_ACTUATORS)), got $(size(U))")
     K = size(U, 1)
+    eltype(U) <: ForwardDiff.Dual && return fuse29_rollout(nn, U)   # the same result (causal network), on the Julia graph
     K <= nn.seq_len || error("fuse29_sequence: shot has $K ticks but the sequence graph is fixed at $(nn.seq_len); use fuse29_rollout")
     padded = zeros(Float32, 1, nn.seq_len, FUSE29_N_ACTUATORS)
     padded[1, 1:K, :] .= Float32.(U)
@@ -530,7 +546,12 @@ end
 
 The 9-vector of heads as a NamedTuple keyed by `FUSE29_HEAD_NAMES`.
 """
-fuse29_named(pred::AbstractVector) = NamedTuple{Symbol.(FUSE29_HEAD_NAMES)}(Tuple(Float64.(pred)))
+fuse29_named(pred::AbstractVector) = NamedTuple{Symbol.(FUSE29_HEAD_NAMES)}(Tuple(_nn_float64.(pred)))
+
+# Float64, keeping the derivatives of a dual number
+_nn_float64(x::Real) = Float64(x)
+_nn_float64(x::ForwardDiff.Dual) = x
+_nn_float32(x::Real) = Float32(IMAS.force_float64(x))
 
 """
     fuse29_prediction(nn::Fuse29NN, pred::AbstractVector, is_h_mode::Bool; time=NaN, n_ticks=0) -> NamedTuple
@@ -541,11 +562,11 @@ the (hysteretic) H-mode gate decision. The four H-mode-only heads
 trained on L-mode ticks and the graph emits unconstrained numbers for them there.
 """
 function fuse29_prediction(nn::Fuse29NN, pred::AbstractVector, is_h_mode::Bool; time::Float64=NaN, n_ticks::Int=0)
-    p = Float64.(pred)
-    gate(name, v) = (name in FUSE29_GATED_HEADS && !is_h_mode) ? NaN : v
+    p = _nn_float64.(pred)
+    gate(name, v) = (name in FUSE29_GATED_HEADS && !is_h_mode) ? oftype(v, NaN) : v
     vals = Tuple(gate(name, p[i]) for (i, name) in enumerate(FUSE29_HEAD_NAMES))
     heads = NamedTuple{Symbol.(FUSE29_HEAD_NAMES)}(vals)
-    return (; heads..., hmode_prob=p[end], is_h_mode, raw=Float32.(pred), rho_ref=nn.rho_ref, time, n_ticks, model=:fuse29)
+    return (; heads..., hmode_prob=p[end], is_h_mode, raw=Float32.(IMAS.force_float64.(pred)), rho_ref=nn.rho_ref, time, n_ticks, model=:fuse29)
 end
 
 """
@@ -637,7 +658,7 @@ mutable struct PedestalNNTracker
     pending_time::Float64
     pending_hmode::Bool
     t_start::Float64
-    last::Vector{Float32}
+    last::Vector{<:Real}
     n_total::Int
     units_checked::Bool
 end
@@ -690,7 +711,7 @@ function pedestal_nn_advance!(tr::PedestalNNTracker, period::Float64, t_now::Flo
     for i in 1:n
         t_i = tr.committed_time + i * period
         pred, s = step_at(t_i, s)
-        p = Float64(pred[end])
+        p = IMAS.force_float64(pred[end])   # the gate is a discrete decision: it looks at the value only
         h = h ? (p > hmode_exit) : (p > hmode_enter)
     end
     if n > 0
