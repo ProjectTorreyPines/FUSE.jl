@@ -33,6 +33,10 @@ Base.@kwdef mutable struct FUSEparameters__ParametersStudyPostdictive{T<:Real} <
     qed_δt::Entry{Float64} = Entry{Float64}("s", "ActorQED internal time step (sets ActorQED.Nt per macro step; missing: ActorQED.Nt as is)"; default=missing, check=x -> @assert x > 0 "qed_δt must be > 0")
     qmin_desired::Entry{Float64} = Entry{Float64}("-", "ActorQED and ActorSawteethSource qmin_desired (ActorDynamicPlasma sets ActorQED.qmin_desired to 1.0 if ≤ 0 with evolve_sawteeth and to 0.0 without, and passes it to ActorSawteethSource)"; default=1.0, check=x -> @assert x >= 0 "qmin_desired must be >= 0")
     sawteeth_period::Entry{Float64} = Entry{Float64}("s", "ActorSawteethSource.period: keep flattening this long after the last sawtooth"; default=0.25)
+    nbi_power_weighted_fractions::Entry{Bool} = Entry{Bool}("-", "DIII-D: beam component fractions power-weighted over the simulated window and used by ActorSimpleNB (sets its power_fractions to :beam_power_fraction; false: per-component maximum over the shot, read by ActorSimpleNB only if that switch is set; other devices: ignored)"; default=true)
+    drop_bad_time_slices::Entry{Bool} =
+        Entry{Bool}("-", "Drop the experimental time slices that cannot be used, and survive a single failed step of the run, instead of failing the shot " *
+                         "(the case must support `bad_time_slices`, e.g. :D3D); what was dropped and why goes to bad_time_slices.json"; default=false)
 end
 
 mutable struct StudyPostdictive{T<:Real} <: AbstractStudy
@@ -94,7 +98,7 @@ function run_postdictive_case(study::StudyPostdictive, shot::Int; kw_case_parame
             # these may be unset (missing), which reading them as sty.<name> refuses
             start_time, end_time, qed_δt = (getproperty(sty, name, missing) for name in (:start_time, :end_time, :qed_δt))
             run_postdictive_case(device, shot; savedir, sty.reconstruction, sty.verbose, start_time, end_time, sty.δt, sty.δt_exact, qed_δt,
-                sty.qmin_desired, sty.sawteeth_period, act_overrides=study.act, kw_case_parameters)
+                sty.qmin_desired, sty.sawteeth_period, sty.nbi_power_weighted_fractions, sty.drop_bad_time_slices, act_overrides=study.act, kw_case_parameters)
         end
     end
 end
@@ -106,7 +110,22 @@ function run_postdictive_case(device::Symbol, shot::Int; kw_case_parameters::Dic
     return (dd=dd, dd_exp=dd_exp)
 end
 
-function run_postdictive_case!(
+function run_postdictive_case!(dd::IMAS.DD, dd_exp::IMAS.DD, device::Symbol, shot::Int;
+    savedir::AbstractString=abspath("."), drop_bad_time_slices::Bool=false, kw...)
+    bad_time_slices = drop_bad_time_slices ? BadTimeSlices() : nothing
+    try
+        return _run_postdictive_case!(dd, dd_exp, device, shot; savedir, bad_time_slices, kw...)
+    finally
+        # also when the case fails: what was dropped until then is what the failure has to be read with
+        if bad_time_slices !== nothing && !isempty(savedir)
+            open(joinpath(savedir, "bad_time_slices.json"), "w") do io
+                JSON.print(io, bad_time_slices.records, 1)
+            end
+        end
+    end
+end
+
+function _run_postdictive_case!(
     dd::IMAS.DD,
     dd_exp::IMAS.DD,
     device::Symbol,
@@ -122,7 +141,9 @@ function run_postdictive_case!(
     qed_δt::Union{Float64,Missing}=missing,
     qmin_desired::Float64=1.0,
     sawteeth_period::Float64=0.25,
+    nbi_power_weighted_fractions::Bool=true,
     act_overrides::Union{Nothing,ParametersAllActors}=nothing,
+    bad_time_slices::Union{Nothing,BadTimeSlices}=nothing,
     kw_case_parameters::Dict{Symbol,Any}
 )
 
@@ -134,24 +155,43 @@ function run_postdictive_case!(
 
     # Get case parameters
     @info "StudyPostdictive: case_parameters($(repr(device)), $shot; $(repr(kw_case_parameters))...)"
-    ini, act = FUSE.case_parameters(device, shot; kw_case_parameters...)
+    # DIII-D: the source tree of each equilibrium slice (case_parameters' EFIT_fallback_tree)
+    efit_provenance = device === :D3D ? Dict{String,Any}() : nothing
+    kw_case = copy(kw_case_parameters)
+    efit_provenance === nothing || (kw_case[:efit_provenance] = efit_provenance)
+    bad_time_slices === nothing || (kw_case[:bad_time_slices] = bad_time_slices)
+    ini, act = FUSE.case_parameters(device, shot; kw_case...)
     if !ismissing(start_time)
         ini.time.simulation_start = start_time
     end
 
-    # time window
-    t0 = ini.time.simulation_start # start_time should be early in the shot, when otherwise ohmic current will be wrong
-    final_time = ini.general.dd.equilibrium.time[end]
-    if !ismissing(end_time)
-        final_time = min(end_time, final_time)
+    # time window, from the simulation start (which init_dropping_bad_start! may move)
+    function time_window()
+        start = ini.time.simulation_start # start_time should be early in the shot, when otherwise ohmic current will be wrong
+        stop = ini.general.dd.equilibrium.time[end]
+        if !ismissing(end_time)
+            stop = min(end_time, stop)
+        end
+        steps = δt_exact ? floor(Int, (stop - start) / δt) : ceil(Int, (stop - start) / δt)
+        @assert steps >= 1 "empty time window: simulation start $start s, end $stop s, δt $δt s"
+        return (; t0=start, Nt=steps, Δt=δt_exact ? steps * δt : stop - start)
     end
-    Nt = δt_exact ? floor(Int, (final_time - t0) / δt) : ceil(Int, (final_time - t0) / δt)
-    @assert Nt >= 1 "empty time window: simulation start $t0 s, end $final_time s, δt $δt s"
-    Δt = δt_exact ? Nt * δt : final_time - t0
+
+    # the time window and what follows from it, redone if init_dropping_bad_start! moves the start
+    function prepare()
+        (; t0, Δt) = time_window()
+        if nbi_power_weighted_fractions && device === :D3D
+            # also switches ActorSimpleNB to these fractions (study.act, applied later, can still override)
+            d3d_nbi_power_weighted_fractions!(ini, act, t0, t0 + Δt)
+        end
+    end
 
     # init
-    @info "StudyPostdictive: ini.time.simulation_start = $(ini.time.simulation_start)"
-    FUSE.init!(dd, ini, act)
+    init_dropping_bad_start!(dd, ini, bad_time_slices; prepare) do
+        @info "StudyPostdictive: ini.time.simulation_start = $(ini.time.simulation_start)"
+        FUSE.init!(dd, ini, act)
+    end
+    (; t0, Nt, Δt) = time_window()
 
     # keep aside the dd with experimental data
     IMAS.fill!(dd_exp, dd)
@@ -251,7 +291,7 @@ function run_postdictive_case!(
     # Run the simulation
     try
         @info "StudyPostdictive: ActorDynamicPlasma(dd, act)"
-        FUSE.ActorDynamicPlasma(dd, act; verbose)
+        FUSE.ActorDynamicPlasma(dd, act; verbose, bad_time_slices)
     catch e
         if isa(e, InterruptException)
             rethrow(e)
@@ -281,6 +321,12 @@ function run_postdictive_case!(
         @info "StudyPostdictive: save dd_benchmark.json"
         IMAS.imas2json(bnch.dd, joinpath(savedir, "dd_benchmark.json"))
 
+        if efit_provenance !== nothing
+            open(joinpath(savedir, "efit_provenance.json"), "w") do io
+                JSON.print(io, merge(efit_provenance, Dict("checks" => OrderedCollections.OrderedDict(efit_provenance["checks"]))), 1)
+            end
+        end
+
         open(joinpath(savedir, "step_provenance.json"), "w") do io
             JSON.print(io, Dict("start" => t0, "δt" => Δt / Nt, "Nt" => Nt, "end" => t0 + Δt, "reached" => dd.global_time), 1)
         end
@@ -292,7 +338,7 @@ function run_postdictive_case!(
         end
     end
 
-    return (; act, t0, Δt, Nt)
+    return (; act, t0, Δt, Nt, efit_provenance)
 end
 
 function animated_plasma_overview(dd::IMAS.DD, dir::AbstractString, dd1::Union{IMAS.dd,Nothing}=nothing; aggregate_hcd::Bool=true, fps::Int=12)

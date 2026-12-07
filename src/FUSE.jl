@@ -42,6 +42,7 @@ include("parameters.jl")
 #= ===== =#
 #  CASES  #
 #= ===== =#
+include("bad_time_slices.jl")
 include(joinpath("cases", "_toksys.jl"))
 include(joinpath("cases", "_cases.jl"))
 
@@ -135,6 +136,7 @@ include(joinpath("actors", "pedestal", "analytic_pedestal_actor.jl"))
 include(joinpath("actors", "pedestal", "EPED_actor.jl"))
 include(joinpath("actors", "pedestal", "WPED_actor.jl"))
 include(joinpath("actors", "pedestal", "nn_predictor.jl"))
+include(joinpath("actors", "pedestal", "nn_predictor_graph.jl"))
 include(joinpath("actors", "pedestal", "nn_predictor_efit.jl"))
 include(joinpath("actors", "pedestal", "pedestal_actor.jl"))
 include(joinpath("actors", "pedestal", "nn_predictor_efit_inputs.jl"))

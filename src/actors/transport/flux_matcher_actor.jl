@@ -27,6 +27,24 @@ import NonlinearSolve, FixedPointAcceleration
             default=:flux_match
         )
     evolve_rotation::Switch{Symbol} = Switch{Symbol}([:flux_match, :fixed, :replay], "-", "Rotation `:flux_match`, keep `:fixed`, or `:replay` from replay_dd"; default=:fixed)
+    rotation_reference::Switch{Symbol} = Switch{Symbol}(
+        [:exb, :main_ion],
+        "-",
+        """
+        Rotation profile that is flux-matched (`evolve_rotation=:flux_match`) or held (`evolve_rotation=:fixed`):
+        * `:exb`: the ExB rotation `rotation_frequency_tor_sonic`; the ion rotations follow from it
+        * `:main_ion`: the toroidal rotation of the main ion (the momentum carrier); the ExB rotation and the rotation of the other
+          ions are recomputed by radial force balance whenever the profiles change, so that pressure gradients feed back on the ExB shear.
+          The main ion rotation is taken from its stored data, or else derived from the ExB rotation at the start.
+          Not used with `evolve_rotation=:replay`""";
+        default=:exb
+    )
+    poloidal_flow::Switch{Symbol} = Switch{Symbol}(
+        [:none, :analytic],
+        "-",
+        "Poloidal flow model of the radial force balance used with `rotation_reference=:main_ion` (see `IMAS.rotation_frequency_offset`)";
+        default=:none
+    )
     evolve_pedestal::Entry{Bool} = Entry{Bool}("-", "Evolve the pedestal at each iteration"; default=false)
     evolve_plasma_sources::Entry{Bool} = Entry{Bool}("-", "Update the plasma sources at each iteration"; default=true)
     consistent_fast_pressure::Entry{Bool} = Entry{Bool}("-", "Refresh the total pressure after the sources (and with them the fast-ion pressure) are updated within each evaluation of the flux-matching residual. When false the transport model sees the fast-ion pressure of the previous evaluation, so the residual depends on the order in which it is evaluated"; default=false)
@@ -65,6 +83,24 @@ import NonlinearSolve, FixedPointAcceleration
         "Step size for each algorithm iteration (note this has a different meaning for each algorithm)";
         default=1.0,
         check=x -> @assert x > 0.0 "must be: step_size > 0.0"
+    )
+    step_limit::Entry{T} = Entry{T}(
+        "-",
+        """
+        `:simple` algorithm only: largest change of a normalized gradient in one iteration, as a fraction of its value (`Inf` for no limit).
+        The limit of each radius and channel is halved when its residual changes sign and doubled, never above `step_limit`,
+        after two iterations in a row without a sign change, so that a radius next to a sharp transport threshold closes in
+        on it instead of jumping back and forth across it""";
+        default=Inf,
+        check=x -> @assert x > 0.0 "must be: step_limit > 0.0"
+    )
+    restart_file::Entry{String} = Entry{String}(
+        "-",
+        """
+        `:simple` algorithm only: file where the state of the solver (normalized gradients of the next iteration, step limits and
+        normalizations) is saved at every iteration. A run that finds the file continues from that state, so a flux match that
+        does not fit in one job can be run in several. Started on the `dd` of the first run it follows the iterations of an
+        uninterrupted run (exactly with `consistent_fast_pressure=true`)"""
     )
     Δt::Entry{Float64} = Entry{Float64}("s", "Evolve for Δt (Inf for steady state)"; default=Inf)
     relax::Entry{Float64} = Entry{Float64}("-", "Relaxation on the final solution"; default=1.0, check=x -> @assert 0.0 <= x <= 1.0 "must be: 0.0 <= relax <= 1.0")
@@ -141,6 +177,10 @@ Available nonlinear solver `algorithm` options:
 `:simple_dfsane`, `:trust`, `:simple`, `:old_anderson`, `:newton` (Levenberg–Marquardt with the exact Jacobian of the full residual), `:custom`, `:none`.
 `:default` is `:simple_dfsane` for every transport model.
 On solver exception, the actor automatically falls back to `:simple_dfsane`.
+
+For transport models that are too expensive for a Jacobian and have sharp thresholds, `:simple` takes `step_limit`
+(largest relative change of a gradient per iteration, adapted per radius and channel) and `restart_file`
+(solver state saved at every iteration, from which a later run continues).
 
 Advanced features include turbulence scaling to target confinement laws (H98, DS03),
 time-dependent evolution with ∂/∂t terms, and the `z_max` parameter to cap normalized
@@ -263,6 +303,7 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
     IMAS.refreeze!(cp1d, :j_non_inductive) # sum from sources
     IMAS.refreeze!(cp1d, :j_ohmic)
     IMAS.freeze!(cp1d, :rotation_frequency_tor_sonic)
+    init_rotation_reference!(cp1d, par)
 
     initial_cp1d = cp1d_copy_primary_quantities(cp1d)
 
@@ -271,12 +312,17 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
         # have happened between t-1 and tnow outside of the flux matcher.
         # The flux_macher then temporarily adds a "∂/∂t implicit" term to this to
         # account for changes that occur because of transport predictions.
-        IMAS.time_derivative_source!(dd)
+        IMAS.time_derivative_source!(dd; poloidal_flow=rotation_poloidal_flow(par))
     end
 
     @assert nand(typeof(actor.actor_ct.actor_neoc) <: ActorNoOperation, typeof(actor.actor_ct.actor_turb) <: ActorNoOperation) "Unable to fluxmatch when all transport actors are turned off"
 
     z_init, profiles_paths, fluxes_paths = pack_z_profiles(cp1d, par)
+    if par.algorithm == :simple && !ismissing(par, :restart_file) && isfile(par.restart_file)
+        # continue a :simple run from the gradients it was about to evaluate, not from those of the profiles
+        @assert !(D <: ForwardDiff.Dual) "restart_file is not supported with a Dual-typed dd"
+        z_init = convert(typeof(z_init), flux_match_simple_load(par.restart_file, par, length(z_init)).z)
+    end
     z_init_scaled = scale_z_profiles(z_init) # scale z_profiles to get smaller stepping using NLsolve
     N_radii = length(par.rho_transport)
     N_channels = round(Int, length(z_init) / N_radii, RoundDown)
@@ -683,12 +729,15 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
                 break
             end
         end
+
+        # ExB rotation consistent with the relaxed profiles
+        rotation_from_reference!(cp1d, par)
     end
 
     # remove the temporary `∂/∂t implicit` term and update the full `∂/∂t` term
     if !isinf(par.Δt)
         deleteat!(dd.core_sources.source, :time_derivative, "identifier.name" => "∂/∂t implicit")
-        IMAS.time_derivative_source!(dd)
+        IMAS.time_derivative_source!(dd; poloidal_flow=rotation_poloidal_flow(par))
     end
 
     # free pressure expressions
@@ -702,8 +751,9 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
         IMAS.unfreeze!(cp1d, field)
     end
 
-    # free rotation expressions (skip if replaying to keep copied data)
-    if par.evolve_rotation != :replay
+    # free rotation expressions (skip if replaying to keep copied data, or if the main ion rotation is the
+    # reference, in which case the stored ion rotations are consistent with the ExB rotation and the poloidal flow model)
+    if par.evolve_rotation != :replay && !uses_main_ion_rotation(par)
         for ion in cp1d.ion
             IMAS.unfreeze!(ion, :rotation_frequency_tor)
         end
@@ -1000,6 +1050,9 @@ function profiles_title(cp1d, profiles_path)
         return "Ions temperature"
     elseif profiles_path[1] == :ion
         ion = cp1d.ion[profiles_path[2]]
+        if profiles_path[end] == :rotation_frequency_tor
+            return "$(ion.label) rotation"
+        end
         return "$(ion.label) density"
     else
         error("$(profiles_path) is not a recognized core_profiles.profiles_1d path")
@@ -1080,9 +1133,11 @@ function flux_match_errors(
     if par.consistent_fast_pressure
         refreeze_pressures!(cp1d)
     end
+    # the sources update the fast-ion densities, and with them the thermal densities that enter the radial force balance
+    par.evolve_plasma_sources && rotation_from_reference!(cp1d, par)
 
     if par.Δt < Inf
-        IMAS.time_derivative_source!(dd, initial_cp1d, par.Δt; name="∂/∂t implicit")
+        IMAS.time_derivative_source!(dd, initial_cp1d, par.Δt; name="∂/∂t implicit", poloidal_flow=rotation_poloidal_flow(par))
     end
 
     # handle fixed widths in TJLF: found at the first evaluation of this flux-matching solve, then held
@@ -1307,30 +1362,75 @@ function flux_match_simple(
 
     N_radii = length(par.rho_transport)
     N_channels = length(zprofiles_old) ÷ N_radii
+    N_z = length(zprofiles_old)
     zweight = similar(zprofiles_old)
-    
+
     for ch in 1:N_channels
         block = (ch-1)*N_radii+1:ch*N_radii
         channel_mean = sum(abs, @view zprofiles_old[block]) / N_radii
         floor_val = channel_mean > 0 ? channel_mean : one(eltype(zweight))
         zweight[block] .= max.(abs.(@view zprofiles_old[block]), floor_val)
     end
-    
+
+    # state of the solver: what a restarted run needs to follow the iterations of an uninterrupted one
+    limited = isfinite(par.step_limit)
+    save_state = !ismissing(par, :restart_file)
+    if save_state && isfile(par.restart_file)
+        state = flux_match_simple_load(par.restart_file, par, N_z)
+        zweight .= state.weight
+        actor.norms .= state.norms
+        state.limit .= min.(state.limit, Float64(par.step_limit))
+    else
+        state = FluxMatchSimpleState(Float64.(dual_values(zprofiles_old)), Float64.(dual_values(zweight)), Float64[],
+            fill(Float64(par.step_limit), N_z), zeros(Int, N_z), zeros(Int, N_z))
+    end
+
     targets, fluxes, errors = flux_match_errors(actor, opt_parameters, initial_cp1d; z_scaled_history, err_history, prog)
     ferror = norm(errors)
     xerror = Inf
     step_size = par.step_size
     while (ferror > ftol) || (xerror .> xtol)
         i += 1
+
+        # Additive step on z, weighted by the fixed per-element scale (see zweight above).
+        dz = step_size * 0.1 .* zweight .* (targets .- fluxes) ./ sqrt.(1.0 .+ fluxes .^ 2 .+ targets .^ 2)
+        if limited
+            # no step larger than a fraction of the local gradient; the fraction is halved where the residual changes
+            # sign and recovers (doubles, up to step_limit) after two iterations in a row without a sign change
+            sgn = Int.(sign.(dual_values(targets .- fluxes)))
+            for k in 1:N_z
+                if sgn[k] * state.last_sign[k] < 0
+                    state.limit[k] /= 2.0
+                    state.same[k] = 0
+                elseif sgn[k] != 0 && sgn[k] == state.last_sign[k]
+                    state.same[k] += 1
+                    if state.same[k] >= 2
+                        state.limit[k] = min(2.0 * state.limit[k], Float64(par.step_limit))
+                        state.same[k] = 0
+                    end
+                end
+            end
+            state.last_sign .= sgn
+            for ch in 1:N_channels
+                block = (ch-1)*N_radii+1:ch*N_radii
+                channel_mean = sum(abs, @view zprofiles_old[block]) / N_radii
+                for k in block
+                    cap = state.limit[k] * max(abs(zprofiles_old[k]), 0.1 * channel_mean)
+                    dz[k] = clamp(dz[k], -cap, cap)
+                end
+            end
+        end
+        zprofiles = zprofiles_old .- dz
+        if save_state
+            # saved before the evaluation: a run stopped inside it, or at max_iterations, continues with this step
+            state.z = Float64.(dual_values(zprofiles))
+            state.norms = Float64.(dual_values(actor.norms))
+            flux_match_simple_save(par.restart_file, state, par)
+        end
         if (i > max_iterations)
-            # if max_iterations > 0
-            #     @info "Unable to flux-match within $(max_iterations) iterations (aerr) = $(ferror) (ftol=$ftol) (xerr) = $(xerror) (xtol = $xtol)"
-            # end
             break
         end
 
-        # Additive step on z, weighted by the fixed per-element scale (see zweight above).
-        zprofiles = zprofiles_old .- step_size * 0.1 .* zweight .* (targets .- fluxes) ./ sqrt.(1.0 .+ fluxes .^ 2 .+ targets .^ 2)
         if ismissing(par, :scale_turbulence_law)
             targets, fluxes, errors = flux_match_errors(actor, scale_z_profiles(zprofiles), initial_cp1d; z_scaled_history, err_history, prog)
         else
@@ -1346,6 +1446,45 @@ function flux_match_simple(
     # `z_scaled_history` already stores the full scaled vector (including the leading
     # `turbulence_scale` element when `scale_turbulence_law` is set)
     return (zero=z_scaled_history[argmin(map(norm, err_history))],)
+end
+
+"""
+    FluxMatchSimpleState
+
+State of the `:simple` flux-matching algorithm between two iterations: the normalized gradients `z` of the next evaluation,
+the fixed step `weight` and flux `norms` of the run, and per radius and channel the step `limit`, the sign of the last
+residual and the number of iterations in a row without a sign change (see `step_limit` and `restart_file`)
+"""
+mutable struct FluxMatchSimpleState
+    z::Vector{Float64}
+    weight::Vector{Float64}
+    norms::Vector{Float64}
+    limit::Vector{Float64}
+    last_sign::Vector{Int}
+    same::Vector{Int}
+end
+
+function flux_match_simple_save(filename::AbstractString, state::FluxMatchSimpleState, par)
+    data = Dict{String,Any}(
+        "rho_transport" => collect(Float64, par.rho_transport),
+        "z" => state.z,
+        "weight" => state.weight,
+        "norms" => state.norms,
+        "limit" => [isfinite(x) ? x : nothing for x in state.limit],
+        "last_sign" => state.last_sign,
+        "same" => state.same)
+    tmp = filename * ".tmp"
+    open(io -> JSON.print(io, data), tmp, "w")
+    mv(tmp, filename; force=true) # a job killed while writing leaves the previous state in place
+    return filename
+end
+
+function flux_match_simple_load(filename::AbstractString, par, N_z::Int)
+    data = JSON.parsefile(filename)
+    @assert length(data["rho_transport"]) == length(par.rho_transport) && Float64.(data["rho_transport"]) ≈ collect(Float64, par.rho_transport) "restart_file $(filename) was written for rho_transport = $(data["rho_transport"])"
+    @assert length(data["z"]) == N_z "restart_file $(filename) holds $(length(data["z"])) gradients, this run evolves $(N_z)"
+    limit = Float64[x === nothing ? Inf : x for x in data["limit"]]
+    return FluxMatchSimpleState(Float64.(data["z"]), Float64.(data["weight"]), Float64.(data["norms"]), limit, Int.(data["last_sign"]), Int.(data["same"]))
 end
 
 function progress_ActorFluxMatcher(dd::IMAS.DD, error::Real)
@@ -1384,6 +1523,91 @@ function evolve_densities_dictionary(cp1d::IMAS.core_profiles__profiles_1d, par:
 end
 
 """
+    uses_main_ion_rotation(par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+
+Whether the main ion rotation is the rotation reference (see `rotation_reference`)
+"""
+function uses_main_ion_rotation(par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+    return par.rotation_reference == :main_ion && par.evolve_rotation != :replay
+end
+
+"""
+    rotation_profile_path(cp1d::IMAS.core_profiles__profiles_1d, par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+
+Path in `cp1d` of the rotation profile that is flux-matched or held fixed
+"""
+function rotation_profile_path(cp1d::IMAS.core_profiles__profiles_1d, par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+    if uses_main_ion_rotation(par)
+        return (:ion, IMAS.main_ion_index(cp1d), :rotation_frequency_tor)
+    else
+        return (:rotation_frequency_tor_sonic,)
+    end
+end
+
+rotation_profile(cp1d::IMAS.core_profiles__profiles_1d, path::Tuple) = getproperty(IMAS.goto(cp1d, path[1:end-1]), path[end])
+
+set_rotation_profile!(cp1d::IMAS.core_profiles__profiles_1d, path::Tuple, value::AbstractVector) = setproperty!(IMAS.goto(cp1d, path[1:end-1]), path[end], value)
+
+"""
+    init_rotation_reference!(cp1d::IMAS.core_profiles__profiles_1d, par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+
+With `rotation_reference=:main_ion`, store the main ion rotation as data (its stored data if any and not identically zero, or else the
+rotation implied by the current ExB rotation with the selected poloidal flow model) and make the ExB and other ion rotations consistent with it.
+With `rotation_reference=:exb`, turn the ion rotations back into expressions of the ExB rotation.
+"""
+function init_rotation_reference!(cp1d::IMAS.core_profiles__profiles_1d, par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+    par.evolve_rotation == :replay && return cp1d
+    if !uses_main_ion_rotation(par)
+        # the ion rotations follow the ExB rotation (as they do after the flux matcher), so that transport
+        # models using the species rotation (e.g. ActorTGLF.parallel_flow=:species) do not see stale data
+        for ion in cp1d.ion
+            IMAS.unfreeze!(ion, :rotation_frequency_tor)
+        end
+        return cp1d
+    end
+    main_ion = cp1d.ion[IMAS.main_ion_index(cp1d)]
+    # an identically-zero stored rotation (e.g. an unmeasured main ion in an input.gacode) is treated as missing
+    if !IMAS.hasdata(main_ion, :rotation_frequency_tor) || all(iszero, main_ion.rotation_frequency_tor)
+        IMAS.unfreeze!(main_ion, :rotation_frequency_tor)
+        main_ion.rotation_frequency_tor = IMAS.sonic2ωtor(cp1d, main_ion; par.poloidal_flow, eqt=rotation_eqt(cp1d, par))
+    end
+    return rotation_from_reference!(cp1d, par)
+end
+
+"""
+    rotation_from_reference!(cp1d::IMAS.core_profiles__profiles_1d, par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+
+With `rotation_reference=:main_ion`, set the ExB rotation and the rotation of the other ions from the main ion rotation by radial force
+balance (`IMAS.ωtor2sonic` and `IMAS.sonic2ωtor` with the selected `poloidal_flow` model). Does nothing otherwise.
+"""
+function rotation_from_reference!(cp1d::IMAS.core_profiles__profiles_1d, par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+    uses_main_ion_rotation(par) || return cp1d
+    im = IMAS.main_ion_index(cp1d)
+    eqt = rotation_eqt(cp1d, par)
+    cp1d.rotation_frequency_tor_sonic = IMAS.ωtor2sonic(cp1d; ind=im, par.poloidal_flow, eqt)
+    for (k, ion) in enumerate(cp1d.ion)
+        k == im && continue
+        ion.rotation_frequency_tor = IMAS.sonic2ωtor(cp1d, ion; par.poloidal_flow, eqt)
+    end
+    return cp1d
+end
+
+"""
+    rotation_poloidal_flow(par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+
+Poloidal flow model of the ion rotations: the selected `poloidal_flow` when the main ion rotation is the rotation reference,
+`:none` otherwise (the ion rotations are then the expressions of the ExB rotation)
+"""
+function rotation_poloidal_flow(par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+    return uses_main_ion_rotation(par) ? par.poloidal_flow : :none
+end
+
+function rotation_eqt(cp1d::IMAS.core_profiles__profiles_1d, par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {P<:Real}
+    par.poloidal_flow == :none && return nothing
+    return IMAS.top_dd(cp1d).equilibrium.time_slice[]
+end
+
+"""
     pack_z_profiles(cp1d::IMAS.core_profiles__profiles_1d{D}, par::OverrideParameters{P,FUSEparameters__ActorFluxMatcher{P}}) where {D<:Real, P<:Real}
 
 Packs the z_profiles based on evolution parameters
@@ -1412,26 +1636,28 @@ function pack_z_profiles(cp1d::IMAS.core_profiles__profiles_1d{D}, par::Override
     end
 
     if par.evolve_rotation == :flux_match
+        rot_path = rotation_profile_path(cp1d, par)
+        ω = rotation_profile(cp1d, rot_path)
         max_rho_idx = IMAS.argmin_abs(cp1d.grid.rho_tor_norm, maximum(par.rho_transport))
-        rot_check = cp1d.rotation_frequency_tor_sonic[1:max_rho_idx]
+        rot_check = ω[1:max_rho_idx]
         if (all(x -> x >= 0, rot_check) || all(x -> x <= 0, rot_check)) && any(x -> x != 0, rot_check)
             # sign-definite, non-zero profile: evolve the inverse scale length of |ω| (ω'/ω is sign invariant) and restore the sign on unpack;
             # mixed-sign or identically zero profiles use the rotation-shear path below
-            z_rot = IMAS.calc_z(cp1d.grid.rho_tor_norm, cp1d.rotation_frequency_tor_sonic, :backward)[cp_gridpoints]
+            z_rot = IMAS.calc_z(cp1d.grid.rho_tor_norm, ω, :backward)[cp_gridpoints]
             append!(z_profiles, z_rot)
         else
             # Use TGYRO approach: evolve normalized rotation shear f_rot = (dω/dr) / w0_norm
             w0_norm = calculate_w0_norm(cp1d.electrons.temperature[1])
 
             # Calculate rotation shear dω/dr
-            dw_dr = IMAS.gradient(cp1d.grid.rho_tor_norm, cp1d.rotation_frequency_tor_sonic)[cp_gridpoints]
+            dw_dr = IMAS.gradient(cp1d.grid.rho_tor_norm, ω)[cp_gridpoints]
 
             # Convert to normalized rotation shear f_rot
             f_rot = dw_dr ./ w0_norm
 
             append!(z_profiles, f_rot)
         end
-        push!(profiles_paths, (:rotation_frequency_tor_sonic,))
+        push!(profiles_paths, rot_path)
         push!(fluxes_paths, (:momentum_tor,))
     end
 
@@ -1540,14 +1766,16 @@ function unpack_z_profiles(
     end
 
     if par.evolve_rotation == :flux_match
+        rot_path = rotation_profile_path(cp1d, par)
+        ω = rotation_profile(cp1d, rot_path)
         max_rho_idx = IMAS.argmin_abs(cp1d.grid.rho_tor_norm, maximum(par.rho_transport))
-        rot_check = cp1d.rotation_frequency_tor_sonic[1:max_rho_idx]
+        rot_check = ω[1:max_rho_idx]
         if (all(x -> x >= 0, rot_check) || all(x -> x <= 0, rot_check)) && any(x -> x != 0, rot_check)
             # sign-definite, non-zero profile: evolve the inverse scale length of |ω| (ω'/ω is sign invariant) and restore the sign on unpack;
             # mixed-sign or identically zero profiles use the rotation-shear path below
             # the 1 rad/s offset guards log(0) when the edge rotation is exactly zero and is removed again so that it does not accumulate across iterations
             rot_sign = all(x -> x <= 0, rot_check) ? -1.0 : 1.0
-            cp1d.rotation_frequency_tor_sonic = rot_sign .* (IMAS.profile_from_z_transport(rot_sign .* cp1d.rotation_frequency_tor_sonic .+ 1, cp1d.grid.rho_tor_norm, cp_rho_transport, z_profiles[counter+1:counter+N]) .- 1)
+            ω_new = rot_sign .* (IMAS.profile_from_z_transport(rot_sign .* ω .+ 1, cp1d.grid.rho_tor_norm, cp_rho_transport, z_profiles[counter+1:counter+N]) .- 1)
         else
             # Use TGYRO approach: convert normalized rotation shear back to rotation frequency
             w0_norm = calculate_w0_norm(cp1d.electrons.temperature[1])
@@ -1559,13 +1787,9 @@ function unpack_z_profiles(
             dw_dr_evolved = f_rot_evolved .* w0_norm
 
             # Use the new profile_from_rotation_shear_transport function
-            cp1d.rotation_frequency_tor_sonic = IMAS.profile_from_rotation_shear_transport(
-                cp1d.rotation_frequency_tor_sonic,
-                cp1d.grid.rho_tor_norm,
-                cp_rho_transport,
-                dw_dr_evolved
-            )
+            ω_new = IMAS.profile_from_rotation_shear_transport(ω, cp1d.grid.rho_tor_norm, cp_rho_transport, dw_dr_evolved)
         end
+        set_rotation_profile!(cp1d, rot_path, ω_new)
         counter += N
     end
 
@@ -1604,6 +1828,9 @@ function unpack_z_profiles(
 
     # re-freeze pressures expressions
     refreeze_pressures!(cp1d)
+
+    # ExB rotation and other ion rotations from the main ion rotation by radial force balance
+    rotation_from_reference!(cp1d, par)
 
     return cp1d
 end
@@ -1785,6 +2012,9 @@ function cp1d_copy_primary_quantities(cp1d::IMAS.core_profiles__profiles_1d{T}) 
         end
         IMAS.unfreeze!(initial_ion, :density)
         initial_ion.temperature = deepcopy(ion.temperature)
+        if IMAS.hasdata(ion, :rotation_frequency_tor)
+            initial_ion.rotation_frequency_tor = deepcopy(ion.rotation_frequency_tor)
+        end
     end
     to_cp1d.rotation_frequency_tor_sonic = deepcopy(cp1d.rotation_frequency_tor_sonic)
     return to_cp1d
@@ -1806,6 +2036,9 @@ function cp1d_copy_primary_quantities!(to_cp1d::T, cp1d::T) where {T<:IMAS.core_
             initial_ion.density_fast .= ion.density_fast
         end
         IMAS.unfreeze!(initial_ion, :density)
+        if IMAS.hasdata(ion, :rotation_frequency_tor)
+            initial_ion.rotation_frequency_tor = copy(ion.rotation_frequency_tor)
+        end
     end
     to_cp1d.rotation_frequency_tor_sonic .= cp1d.rotation_frequency_tor_sonic
     return to_cp1d
@@ -2078,12 +2311,14 @@ function ad_flux_match_errors!(
         evolve_densities = evolve_densities_dictionary(cp1d_ad, par)
         modify_electron_density = evolve_densities[:electrons] == :quasi_neutrality
         IMAS.intrinsic_sources!(dd_ad; bootstrap=false, modify_electron_density, actor.act.ActorSources.fast_density_knee)
+        # the sources update the fast-ion densities, and with them the thermal densities that enter the radial force balance
+        rotation_from_reference!(cp1d_ad, par)
     end
 
     # Source from the change the flux matcher makes to the profiles over Δt, as in flux_match_errors:
     # its derivative grows as 1/Δt and dominates the Jacobian for short time steps
     if par.Δt < Inf
-        IMAS.time_derivative_source!(dd_ad, initial_cp1d, par.Δt; name="∂/∂t implicit")
+        IMAS.time_derivative_source!(dd_ad, initial_cp1d, par.Δt; name="∂/∂t implicit", poloidal_flow=rotation_poloidal_flow(par))
     end
 
     # Build InputTGLF from dd_ad (Dual-typed)
@@ -2140,7 +2375,7 @@ function ad_flux_match_errors!(
     turb_m1d = resize!(turb_model.profiles_1d)
     turb_m1d.time = dd_ad.global_time
     turb_m1d.grid_flux.rho_tor_norm = T.(par.rho_transport)
-    GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), flux_solutions, turb_m1d, eqt_ad, cp1d_ad)
+    GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), flux_solutions, turb_m1d, eqt_ad, cp1d_ad; momentum_convention=:tglf)
 
     # Neoclassical transport
     actor_neoc = actor.actor_ct.actor_neoc
@@ -2170,6 +2405,9 @@ function ad_flux_match_errors!(
                     geometry.a, nx=neoc_par.yancc_nx, nalpha=neoc_par.yancc_nalpha, rtol=neoc_par.yancc_rtol,
                     cache=actor_neoc.yancc_caches[k], rho_s, rmin)
             end
+        elseif neoc_par.model == :yanccnn
+            neoc_flux_solutions = yanccnn_flux_solutions([NeoclassicalTransport.InputNEO(eqt_ad, cp1d_ad, i) for i in cp_gridpoints], cp1d_ad, cp_gridpoints;
+                model=neoc_par.yanccnn_model, neoc_par.warn_nn_train_bounds)
         else
             error("jacobian_method=:forward_ad does not support neoclassical model :$(neoc_par.model)")
         end
@@ -2182,6 +2420,8 @@ function ad_flux_match_errors!(
         neoc_m1d.grid_flux.rho_tor_norm = T.(par.rho_transport)
         if neoc_par.model == :changhinton
             GACODE.flux_gacode_to_imas((:ion_energy_flux,), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
+        elseif neoc_par.model == :yanccnn
+            GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad; momentum_convention=:neo)
         else
             GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
         end
@@ -2238,6 +2478,9 @@ function cp1d_copy_primary_quantities_promote!(to_cp1d::IMAS.core_profiles__prof
             to_ion.density_fast = T.(from_ion.density_fast)
         end
         IMAS.unfreeze!(to_ion, :density)
+        if IMAS.hasdata(from_ion, :rotation_frequency_tor)
+            to_ion.rotation_frequency_tor = T.(from_ion.rotation_frequency_tor)
+        end
     end
     to_cp1d.rotation_frequency_tor_sonic = T.(from_cp1d.rotation_frequency_tor_sonic)
     return to_cp1d

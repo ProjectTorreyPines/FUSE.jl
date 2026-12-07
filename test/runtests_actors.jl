@@ -20,6 +20,117 @@ using Test
     FUSE.ActorFluxMatcher(dd, act)
 end
 
+@testset "fluxmatcher main ion rotation reference" begin
+    ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
+    dd = IMAS.dd()
+    FUSE.init(dd, ini, act)
+    act.ActorFluxMatcher.max_iterations = 2
+    act.ActorFluxMatcher.evolve_densities = :fixed
+    act.ActorTGLF.model = :TGLFNN
+    act.ActorFluxMatcher.rotation_reference = :main_ion
+    cp1d = dd.core_profiles.profiles_1d[]
+    eqt = dd.equilibrium.time_slice[]
+    im = IMAS.main_ion_index(cp1d)
+
+    # :fixed holds the main ion rotation; the ExB rotation follows the evolved pressure by radial force balance
+    Ω_main = IMAS.sonic2ωtor(cp1d, cp1d.ion[im])
+    act.ActorFluxMatcher.evolve_rotation = :fixed
+    FUSE.ActorFluxMatcher(dd, act)
+    @test IMAS.hasdata(cp1d.ion[im], :rotation_frequency_tor)
+    @test cp1d.ion[im].rotation_frequency_tor ≈ Ω_main
+    @test cp1d.rotation_frequency_tor_sonic ≈ IMAS.ωtor2sonic(cp1d; ind=im)
+
+    # :flux_match evolves the main ion rotation, with species parallel flows and analytic poloidal flow
+    act.ActorFluxMatcher.evolve_rotation = :flux_match
+    act.ActorFluxMatcher.poloidal_flow = :analytic
+    act.ActorTGLF.parallel_flow = :species
+    FUSE.ActorFluxMatcher(dd, act)
+    @test cp1d.rotation_frequency_tor_sonic ≈ IMAS.ωtor2sonic(cp1d; ind=im, poloidal_flow=:analytic, eqt)
+    for ion in cp1d.ion
+        @test ion.rotation_frequency_tor ≈ IMAS.sonic2ωtor(cp1d, ion; poloidal_flow=:analytic, eqt)
+    end
+
+    # time-dependent step: the ∂/∂t momentum term uses the same poloidal flow model as the ion rotations
+    act.ActorFluxMatcher.Δt = 0.01
+    FUSE.ActorFluxMatcher(dd, act)
+    @test cp1d.rotation_frequency_tor_sonic ≈ IMAS.ωtor2sonic(cp1d; ind=im, poloidal_flow=:analytic, eqt)
+end
+
+@testset "fluxmatcher simple: step limit and restart file" begin
+    ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
+    dd0 = IMAS.dd()
+    FUSE.init(dd0, ini, act)
+    act.ActorTGLF.model = :TGLFNN
+    act.ActorFluxMatcher.algorithm = :simple
+    act.ActorFluxMatcher.evolve_pedestal = false
+    act.ActorFluxMatcher.step_limit = 0.3
+    act.ActorFluxMatcher.consistent_fast_pressure = true # the residual does not depend on the evaluations made before it
+    mktempdir() do dir
+        # 6 iterations in one run
+        act.ActorFluxMatcher.restart_file = joinpath(dir, "one.json")
+        act.ActorFluxMatcher.max_iterations = 6
+        one = FUSE.ActorFluxMatcher(deepcopy(dd0), act)
+        @test isfile(act.ActorFluxMatcher.restart_file)
+        # the same iterations in two runs: the second continues from the file of the first, on the dd the first started from
+        act.ActorFluxMatcher.restart_file = joinpath(dir, "two.json")
+        act.ActorFluxMatcher.max_iterations = 3
+        first = FUSE.ActorFluxMatcher(deepcopy(dd0), act)
+        second = FUSE.ActorFluxMatcher(deepcopy(dd0), act)
+        both = vcat(first.err_history, second.err_history)
+        @test length(one.err_history) == 7
+        @test length(both) == 8
+        for k in eachindex(one.err_history)
+            @test both[k] ≈ one.err_history[k] rtol = 1e-8
+        end
+        # no gradient moves by more than the limit in one iteration
+        state = FUSE.flux_match_simple_load(act.ActorFluxMatcher.restart_file, second.par, length(second.z_solution))
+        @test all(x -> 0.0 < x <= 0.3, state.limit)
+        # a file written for other radii is refused
+        act.ActorFluxMatcher.rho_transport = collect(act.ActorFluxMatcher.rho_transport)[1:end-1]
+        @test_throws AssertionError FUSE.ActorFluxMatcher(deepcopy(dd0), act)
+    end
+end
+
+@testset "neoclassical yanccnn" begin
+    ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
+    dd = IMAS.dd()
+    FUSE.init(dd, ini, act)
+
+    act.ActorNeoclassical.model = :yanccnn
+    actor = FUSE.ActorNeoclassical(dd, act)
+    model = dd.core_transport.model[:neoclassical]
+    @test model.identifier.name == "Yancc-NN"
+    m1d = model.profiles_1d[]
+    nrho = length(actor.par.rho_transport)
+    @test length(m1d.electrons.energy.flux) == nrho
+    @test all(isfinite, m1d.electrons.energy.flux)
+    @test all(isfinite, m1d.total_ion_energy.flux)
+    @test all(isfinite, m1d.electrons.particles.flux)
+    @test all(isfinite, m1d.momentum_tor.flux)
+    # one particle flux per ion
+    cp1d = dd.core_profiles.profiles_1d[]
+    @test length(m1d.ion) == length(cp1d.ion)
+    @test all(length(sol.PARTICLE_FLUX_i) == length(cp1d.ion) for sol in actor.flux_solutions)
+    # the model of the dimensionless inputs alone gives other fluxes
+    act.ActorNeoclassical.yanccnn_model = "yanccnn_mastu+nstx_flux_unitless"
+    actor_unitless = FUSE.ActorNeoclassical(deepcopy(dd), act)
+    @test all(isfinite(sol.ENERGY_FLUX_i) for sol in actor_unitless.flux_solutions)
+    @test actor_unitless.flux_solutions[1].ENERGY_FLUX_i != actor.flux_solutions[1].ENERGY_FLUX_i
+    act.ActorNeoclassical.yanccnn_model = "yanccnn_mastu+nstx_flux"
+
+    # flux matching with both Jacobian methods
+    act.ActorTGLF.model = :TGLFNN
+    act.ActorFluxMatcher.max_iterations = 2
+    act.ActorFluxMatcher.evolve_pedestal = false
+    for (algorithm, jacobian_method) in ((:simple_dfsane, :finite_diff), (:simple_trust, :forward_ad))
+        dd1 = deepcopy(dd)
+        act.ActorFluxMatcher.algorithm = algorithm
+        act.ActorFluxMatcher.jacobian_method = jacobian_method
+        FUSE.ActorFluxMatcher(dd1, act)
+        @test dd1.core_transport.model[:neoclassical].identifier.name == "Yancc-NN"
+    end
+end
+
 @testset "Mars Actor CHEASE run" begin
     ini, act = FUSE.case_parameters(:D3D, :default)
     dd = IMAS.dd()
@@ -244,6 +355,78 @@ end
     # a vacuum slice has ip=0, so ip_from=:equilibrium would never leave vacuum mode
     act.ActorEquilibrium.ip_from = :equilibrium
     @test_throws AssertionError FUSE.ActorEquilibrium(dd, act; vacuum_ip_threshold=1e6)
+end
+
+@testset "ActorFRESCO holds the flux level across calls" begin
+    ini, act = FUSE.case_parameters(:D3D, :default)
+    dd = IMAS.dd()
+    FUSE.init(dd, ini, act)
+    act.ActorEquilibrium.model = :FRESCO
+    act.ActorFRESCO.nR = 65
+    act.ActorFRESCO.nZ = 65
+    actor = FUSE.ActorEquilibrium(dd, act.ActorEquilibrium, act; ip_from=:core_profiles)
+
+    # the first call takes the level from the psi_boundary it is handed (after ActorEquilibrium's prepare)
+    FUSE.finalize(FUSE.step(actor))
+    held = actor.eq_actor.ψbound
+    @test held !== nothing && isfinite(held)
+
+    # the coil fit leaves psi_boundary off its target, and the grids hand that level to the next call
+    # (ActorStationaryPlasma and ActorDynamicPlasma refresh them between equilibrium calls)
+    psib_out = dd.equilibrium.time_slice[].global_quantities.psi_boundary
+    @test !isapprox(psib_out, held; rtol=1e-6)
+    FUSE.latest_equilibrium_grids!(dd)
+    @test dd.core_profiles.profiles_1d[].grid.psi[end] ≈ psib_out
+
+    # the next call of the same actor still targets the held level, not the one the previous call left
+    FUSE.finalize(FUSE.step(actor))
+    @test actor.eq_actor.ψbound == held
+    targets = [cp.target for cp in actor.eq_actor.canvas.flux_cps]
+    @test !isempty(targets) && all(==(held), targets)
+end
+
+@testset "ActorEquilibrium advances the flux of the plasma boundary by the loop voltage" begin
+    ohmic(dd) = [coil for coil in dd.pf_active.coil if IMAS.is_ohmic_coil(coil) && !FUSE.VacuumFields.is_active(coil)]
+    function ohmic_flux(dd, pr, pz)
+        coils = [FUSE.VacuumFields.MultiCoil(coil) for coil in ohmic(dd)]
+        return sum(sum(FUSE.VacuumFields.ψ(coil, r, z) for coil in coils) for (r, z) in zip(pr, pz)) / length(pr)
+    end
+    for model in (:FRESCO, :TEQUILA)
+        ini, act = FUSE.case_parameters(:D3D, :default)
+        dd = IMAS.dd()
+        FUSE.init(dd, ini, act)
+        act.ActorEquilibrium.model = model
+        act.ActorFRESCO.nR = 65
+        act.ActorFRESCO.nZ = 65
+        act.ActorEquilibrium.ψbound_from = :vloop_edge
+        actor = FUSE.ActorEquilibrium(dd, act.ActorEquilibrium, act; ip_from=:core_profiles)
+
+        # at one time the level is held
+        FUSE.finalize(FUSE.step(actor))
+        held = actor.eq_actor.ψbound
+        FUSE.latest_equilibrium_grids!(dd)
+        FUSE.finalize(FUSE.step(actor))
+        @test actor.eq_actor.ψbound == held
+        psib = dd.equilibrium.time_slice[].global_quantities.psi_boundary
+
+        # a time step later it has moved by the loop voltage times the time step, and the ohmic coils supply that flux
+        eqt = dd.equilibrium.time_slice[]
+        Δψ = IMAS.vloop(dd.core_profiles.profiles_1d[], eqt; method=:edge) * 0.1
+        pr, pz = copy(eqt.boundary.outline.r), copy(eqt.boundary.outline.z)
+        ψohmic = ohmic_flux(dd, pr, pz)
+        FUSE.latest_equilibrium_grids!(dd)
+        dd.global_time += 0.1
+        actor.par.ψbound_ohmic = true
+        FUSE.finalize(FUSE.step(actor))
+        @test !isempty(ohmic(dd))
+        @test actor.eq_actor.ψbound ≈ held + Δψ rtol = 1e-12
+        @test ohmic_flux(dd, pr, pz) - ψohmic ≈ Δψ rtol = 1e-10
+        # the boundary of the free-boundary solution follows (to the coil fit's offset from its target)
+        @test dd.equilibrium.time_slice[].global_quantities.psi_boundary - psib ≈ Δψ rtol = 1e-2
+        if model == :FRESCO
+            @test all(cp.target == actor.eq_actor.ψbound for cp in actor.eq_actor.canvas.flux_cps)
+        end
+    end
 end
 
 @testset "ActorCoreRadHeatFlux" begin

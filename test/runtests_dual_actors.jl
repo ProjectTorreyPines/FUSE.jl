@@ -257,6 +257,23 @@ end
     @test all(v -> all(isfinite, partials(v)), profiles(dd))
 end
 
+@testset "ActorFINN with duals" begin
+    a = deepcopy(act)
+    a.ActorFINN.finn_model = "finn_sat3_d3d_withnegD"
+    a.ActorFINN.warn_nn_train_bounds = false
+    for evolve_rotation in (:fixed, :flux_match)
+        a.ActorFINN.evolve_rotation = evolve_rotation
+        run!(dd) = (FUSE.ActorFINN(dd, a); dd)
+        out(dd) = (cp1d = dd.core_profiles.profiles_1d[]; vcat(profiles(dd), cp1d.rotation_frequency_tor_sonic))
+        # Te, Ti, ne and rotation are compared each on its own scale (see `ad_vs_fd`)
+        @test ad_vs_fd(dd0, run!, out; blocks=4) < 1e-3
+    end
+    # the network responds to the inputs: the profiles inside the transport grid carry non-zero partials
+    dd = seeded(dd0)
+    FUSE.ActorFINN(dd, a)
+    @test any(v -> any(!iszero, partials(v)), dd.core_profiles.profiles_1d[].electrons.temperature[1:10])
+end
+
 @testset "equilibrium with duals" begin
     a = deepcopy(act)
     a.ActorEquilibrium.model = :FRESCO
