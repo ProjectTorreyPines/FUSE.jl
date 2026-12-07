@@ -163,16 +163,18 @@ function assign_profile_slices(cp_times::AbstractVector{<:Real}, source_times::A
 end
 
 """
-    replay_pairing(cp_times::AbstractVector{<:Real}, sim_times::AbstractVector{<:Real}, k_of::AbstractDict, source_times::AbstractVector{<:Real}, replaced::AbstractVector{<:Real}; t_lo::Real, t_hi::Real)
+    replay_pairing(cp_times::AbstractVector{<:Real}, sim_times::AbstractVector{<:Real}, k_of::AbstractDict, source_times::AbstractVector{<:Real}, replaced::AbstractVector{<:Real}; t_lo::Real, t_hi::Real, gap_ticks::AbstractVector{<:Real}=Float64[])
 
 Which source slice the replay serves at each simulation time: the core_profiles slice at or before t (`tick`), and
 the source slice `k_of[tick]` if that slice was replaced. `outcome` is `:source`, `:fit_skipped` (inside
-`[t_lo, t_hi]` but not replaced), `:fit_out_of_band` or `:no_slice`. One `(; t_sim, tick, source_time, outcome)` per time.
+`[t_lo, t_hi]` but not replaced), `:fit_in_gap` (one of `gap_ticks`, the slices left as fitted because no source
+slice is near enough), `:fit_out_of_band` or `:no_slice`. One `(; t_sim, tick, source_time, outcome)` per time.
 """
 function replay_pairing(cp_times::AbstractVector{<:Real}, sim_times::AbstractVector{<:Real}, k_of::AbstractDict,
-    source_times::AbstractVector{<:Real}, replaced::AbstractVector{<:Real}; t_lo::Real, t_hi::Real)
+    source_times::AbstractVector{<:Real}, replaced::AbstractVector{<:Real}; t_lo::Real, t_hi::Real, gap_ticks::AbstractVector{<:Real}=Float64[])
     @assert issorted(cp_times) "replay_pairing: cp_times must be sorted"
     is_replaced = Set{Float64}(Float64.(replaced))
+    in_gap = Set{Float64}(Float64.(gap_ticks))
     rows = NamedTuple{(:t_sim, :tick, :source_time, :outcome),Tuple{Float64,Float64,Union{Nothing,Float64},Symbol}}[]
     for t in sim_times
         j = searchsortedlast(cp_times, t)
@@ -184,7 +186,7 @@ function replay_pairing(cp_times::AbstractVector{<:Real}, sim_times::AbstractVec
         if tick in is_replaced
             push!(rows, (; t_sim=Float64(t), tick, source_time=Float64(source_times[k_of[tick]]), outcome=:source))
         else
-            push!(rows, (; t_sim=Float64(t), tick, source_time=nothing, outcome=(t_lo <= tick <= t_hi ? :fit_skipped : :fit_out_of_band)))
+            push!(rows, (; t_sim=Float64(t), tick, source_time=nothing, outcome=(tick in in_gap ? :fit_in_gap : t_lo <= tick <= t_hi ? :fit_skipped : :fit_out_of_band)))
         end
     end
     return rows

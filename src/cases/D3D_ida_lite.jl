@@ -342,14 +342,37 @@ function ida_lite_phi_n(psi_n::AbstractVector{<:Real}, q::AbstractVector{<:Real}
     return phi ./ (phi[i0] + 0.5 * (y[i0] + q1) * (1.0 - x[i0]))
 end
 
-# slices whose q gives a Phi_N map, with finite positive ne/Te/Ti over the mapped points (and a live CER route for :CER)
+# slices whose q gives a Phi_N map, with finite positive ne/Te/Ti over the mapped points (and a live CER route for :CER),
+# and finite Zeff / carbon density on the ni routes the slice uses (so that ni is finite)
 function ida_lite_usable_slices(ida, n_psi::Int; ni_source::Symbol, impurity_Z::Float64)
     ok(a, k) = all(x -> isfinite(x) && x > 0.0, @view(a[1:n_psi, k]))
+    finite(a, k) = all(isfinite, @view(a[1:n_psi, k]))
     return BitVector(map(eachindex(ida.time)) do k
         ni_source === :CER && !(ida.cer_live[k] && impurity_Z == 6.0) && return false
         ida_lite_phi_n(ida.psi_n[1:n_psi], @view(ida.q[1:n_psi, k])) === nothing && return false
+        use_vb, use_cer, _ = ida_lite_routes(ni_source, ida.vb_live[k], ida.cer_live[k], impurity_Z)
+        use_vb && !finite(ida.Zeff, k) && return false
+        use_cer && !finite(ida.n_12C6, k) && return false
         return ok(ida.n_e, k) && ok(ida.T_e, k) && ok(ida.T_12C6, k)
     end)
+end
+
+"""
+    ida_lite_zeff_clamped(ida, ks, n_psi::Int; ni_source::Symbol, impurity_Z::Float64)
+
+Number of mapped points on the slices `ks` whose stored Zeff [`ida_lite_ni`](@ref) clamps: `below_1` (taken as 1) and
+`at_or_above_Z` (taken as Z, which leaves no main ions there). Slices that do not use the Zeff route are not counted.
+"""
+function ida_lite_zeff_clamped(ida, ks, n_psi::Int; ni_source::Symbol, impurity_Z::Float64)
+    below_1, at_or_above_Z = 0, 0
+    for k in ks
+        use_vb, _, _ = ida_lite_routes(ni_source, ida.vb_live[k], ida.cer_live[k], impurity_Z)
+        use_vb || continue
+        z = @view(ida.Zeff[1:n_psi, k])
+        below_1 += count(<(1.0), z)
+        at_or_above_Z += count(>=(impurity_Z), z)
+    end
+    return (; below_1, at_or_above_Z)
 end
 
 # IDA slice k onto cp1d's rho_tor_norm (Phi_N = rho_tor_norm²), written as ActorFitProfiles writes its fit
@@ -367,6 +390,7 @@ function ida_lite_map_slice!(cp1d::IMAS.core_profiles__profiles_1d, ida, k::Int,
         return skipped("SKIPPED: non-finite or non-positive ne/Te/Ti, kept the fit")
     end
     ni = on_rho(ida.ni)
+    all(isfinite, ni) || return skipped("SKIPPED: non-finite main-ion density, kept the fit")
 
     bulk_ion = nothing
     imp_ion = nothing
@@ -414,18 +438,21 @@ end
     apply_ida_lite_profiles!(dd::IMAS.DD, path::AbstractString;
         ni_source::Symbol=:all, impurity_Z::Float64=6.0, rotation::Bool=true, time_pad::Float64=0.02, radial_interp::Symbol=:pchip,
         ensemble_estimator::Symbol=:mean, ensemble_band::Symbol=:percentile, grid_mode::Symbol=:shared,
-        bad_times::AbstractVector{<:Real}=Float64[], sim_times::AbstractVector{<:Real}=Float64[], strict_pairing::Bool=false)
+        bad_times::AbstractVector{<:Real}=Float64[], sim_times::AbstractVector{<:Real}=Float64[], strict_pairing::Bool=false,
+        max_time_distance::Union{Missing,Float64}=missing)
 
 Overwrite `dd.core_profiles` (in a postdiction, `ini.general.dd` before `init!`) with the IDA-lite profiles of `path`.
 
 Every core_profiles slice within `time_pad` of the IDA-lite coverage takes the nearest IDA slice
 ([`assign_profile_slices`](@ref)) verbatim; outside it the fit is kept. IDA slices at `bad_times` and slices
-without a usable q or ne/Te/Ti are dropped first. The radial map is IDA's Phi_N from its q onto rho_tor_norm²,
+without a usable q, ne/Te/Ti or Zeff are dropped first. Where that, or a hole in the file's time basis, leaves the
+nearest IDA slice more than `max_time_distance` away, the fit is kept too (`missing`: the larger of `time_pad` and the
+file's median time step, so a single dropped slice is bridged and a longer hole is not; `Inf`: no limit). The radial map is IDA's Phi_N from its q onto rho_tor_norm²,
 as bouquet places IDA profiles. ni follows bouquet's Zeff route ladder ([`ida_lite_ni`](@ref)), the impurity carries
 the dilution and the main ion follows from quasi-neutrality. Rotation is replaced if `rotation`.
 
-[`replay_pairing`](@ref) over `sim_times` must find IDA at every step inside coverage (`strict_pairing`: else error, otherwise warn).
-Returns what was done: `(; ida, assign, m, pairing, bad_dropped, unusable_times, t_lo, t_hi, n_psi, cp_times, in_band)`.
+[`replay_pairing`](@ref) over `sim_times` must find IDA at every step inside coverage and not in such a hole (`strict_pairing`: else error, otherwise warn).
+Returns what was done: `(; ida, assign, m, pairing, bad_dropped, unusable_times, t_lo, t_hi, n_psi, cp_times, in_band, max_time_distance, zeff_clamped)`.
 """
 function apply_ida_lite_profiles!(dd::IMAS.DD, path::AbstractString;
     ni_source::Symbol=:all,
@@ -438,9 +465,16 @@ function apply_ida_lite_profiles!(dd::IMAS.DD, path::AbstractString;
     grid_mode::Symbol=:shared,
     bad_times::AbstractVector{<:Real}=Float64[],
     sim_times::AbstractVector{<:Real}=Float64[],
-    strict_pairing::Bool=false)
+    strict_pairing::Bool=false,
+    max_time_distance::Union{Missing,Float64}=missing)
 
     ida = read_ida_lite(path; ensemble_estimator, ensemble_band, need_carbon=(ni_source === :CER), need_rotation=rotation, need_q=true, grid_mode)
+    if ismissing(max_time_distance)
+        # the file's own median time step, before any slice is dropped
+        steps = sort!(diff(ida.time))
+        max_time_distance = max(time_pad, steps[(end+1)÷2])
+    end
+    @assert max_time_distance >= 0.0 "max_time_distance must be >= 0"
     bad_dropped = Float64[]
     if !isempty(bad_times)
         bad = [round(Float64(t); digits=6) for t in bad_times]
@@ -455,7 +489,7 @@ function apply_ida_lite_profiles!(dd::IMAS.DD, path::AbstractString;
     # IDA points up to and including the first psi_n >= 1
     n_psi = something(findfirst(>=(1.0), ida.psi_n), length(ida.psi_n))
     usable = ida_lite_usable_slices(ida, n_psi; ni_source, impurity_Z)
-    @assert any(usable) "$path: no usable IDA-lite slice (q, ne/Te/Ti or CER route)"
+    @assert any(usable) "$path: no usable IDA-lite slice (q, ne/Te/Ti, Zeff or CER route)"
     unusable_times = ida.time[.!usable]
     if !all(usable)
         @warn "apply_ida_lite_profiles!: dropped $(length(unusable_times)) unusable IDA-lite slice(s) before matching: $(unusable_times)"
@@ -474,11 +508,16 @@ function apply_ida_lite_profiles!(dd::IMAS.DD, path::AbstractString;
     assign = assign_profile_slices(in_band, ida.time)
     k_of = Dict(zip(in_band, assign.k))
 
-    replaced, dt_used, notes, n_no_pair = Float64[], Float64[], Tuple{Float64,String}[], 0
+    replaced, dt_used, notes, n_no_pair, too_far, k_used = Float64[], Float64[], Tuple{Float64,String}[], 0, Float64[], Int[]
     for cp1d in dd.core_profiles.profiles_1d
         time0 = cp1d.time
         t_lo <= time0 <= t_hi || continue
         k = k_of[time0]
+        # 1 μs of slack, as assign_profile_slices compares distances
+        if abs(time0 - ida.time[k]) > max_time_distance + 1e-6
+            push!(too_far, time0)
+            continue
+        end
         r = ida_lite_map_slice!(cp1d, ida, k, n_psi; radial_interp, rotation)
         for why in r.notes
             push!(notes, (time0, why))
@@ -487,31 +526,42 @@ function apply_ida_lite_profiles!(dd::IMAS.DD, path::AbstractString;
         r.outcome === :replaced || continue
         push!(replaced, time0)
         push!(dt_used, time0 - ida.time[k])
+        push!(k_used, k)
     end
-    m = (; replaced, dt_used, notes, n_no_pair)
+    m = (; replaced, dt_used, notes, n_no_pair, too_far)
+    if !isempty(too_far)
+        @warn "apply_ida_lite_profiles!: kept the fit on $(length(too_far)) core_profiles slice(s) more than $(round(max_time_distance; digits=6)) s from the nearest IDA-lite slice ($(round(first(too_far); digits=6)) to $(round(last(too_far); digits=6)) s)"
+    end
+    zeff_clamped = ida_lite_zeff_clamped(ida, unique!(k_used), n_psi; ni_source, impurity_Z)
+    if zeff_clamped.at_or_above_Z > 0
+        @warn "apply_ida_lite_profiles!: Zeff >= $(impurity_Z) at $(zeff_clamped.at_or_above_Z) point(s) of the replayed IDA-lite slices, which leaves no main ions there"
+    end
 
     cp_times = [cp1d.time for cp1d in dd.core_profiles.profiles_1d]
     @assert !isempty(replaced) "no core_profiles slice inside the IDA-lite coverage [$t_lo, $t_hi] s was replaced (core_profiles times: $(extrema(cp_times; init=(NaN, NaN))))"
-    pairing = replay_pairing(cp_times, sim_times, k_of, ida.time, replaced; t_lo, t_hi)
-    bad_pairs = [r for r in pairing if t_lo + 1e-6 <= r.t_sim <= t_hi && r.outcome !== :source]
+    pairing = replay_pairing(cp_times, sim_times, k_of, ida.time, replaced; t_lo, t_hi, gap_ticks=too_far)
+    bad_pairs = [r for r in pairing if t_lo + 1e-6 <= r.t_sim <= t_hi && !(r.outcome in (:source, :fit_in_gap))]
     if !isempty(bad_pairs)
         msg = "apply_ida_lite_profiles!: $(length(bad_pairs)) step(s) inside IDA-lite coverage would replay a non-IDA profile: " *
               join(("t=$(r.t_sim) -> tick $(r.tick) ($(r.outcome))" for r in bad_pairs[1:min(end, 5)]), "; ")
         strict_pairing ? error(msg) : @warn(msg)
     end
     dd.core_profiles.code.name = "IDA-lite"
-    return (; ida, assign, m, pairing, bad_dropped, unusable_times, t_lo, t_hi, n_psi, cp_times, in_band)
+    return (; ida, assign, m, pairing, bad_dropped, unusable_times, t_lo, t_hi, n_psi, cp_times, in_band, max_time_distance, zeff_clamped)
 end
 
 """
     ida_lite_provenance(r)
 
 What [`apply_ida_lite_profiles!`](@ref) returned (`r`), as written to `ida_provenance.json`: the file, its coverage, the slices dropped,
-and which IDA-lite slice the replay serves at each simulation step (`replay_pairing`)
+how far in time the replaced slices are from their IDA-lite slice and how many were left as fitted for being too far,
+the Zeff points clamped, and which IDA-lite slice the replay serves at each simulation step (`replay_pairing`)
 """
 function ida_lite_provenance(r)
     pairing = [Dict("t_sim" => p.t_sim, "tick" => isnan(p.tick) ? nothing : p.tick, "ida_time" => p.source_time, "outcome" => p.outcome === :source ? "ida" : String(p.outcome))
                for p in r.pairing]
     return Dict("ida_file" => r.ida.path, "t_lo" => r.t_lo, "t_hi" => r.t_hi, "bad_dropped" => r.bad_dropped, "unusable_times" => r.unusable_times,
-        "n_replaced" => length(r.m.replaced), "sim_times" => [p.t_sim for p in r.pairing], "replay_pairing" => pairing)
+        "n_replaced" => length(r.m.replaced), "max_time_distance" => r.max_time_distance,
+        "max_abs_dt_used" => maximum(abs, r.m.dt_used; init=0.0), "n_kept_too_far" => length(r.m.too_far),
+        "n_zeff_below_1" => r.zeff_clamped.below_1, "n_zeff_at_or_above_Z" => r.zeff_clamped.at_or_above_Z, "sim_times" => [p.t_sim for p in r.pairing], "replay_pairing" => pairing)
 end
