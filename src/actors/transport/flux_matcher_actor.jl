@@ -2325,7 +2325,9 @@ function ad_flux_match_errors!(
     eqt_ad = dd_ad.equilibrium.time_slice[]
     turb_par = actor.actor_ct.actor_turb.par
     cp_gridpoints = [argmin_abs(cp1d_ad.grid.rho_tor_norm, rho_x) for rho_x in par.rho_transport]
-    input_tglfs_dual = TurbulentTransport.InputTGLF(eqt_ad, cp1d_ad, cp_gridpoints, turb_par.sat_rule, turb_par.electromagnetic, turb_par.lump_ions; MXH_modes=turb_par.MXH_modes)
+    # the inputs ActorTGLF builds in the primal residual (tglf_actor.jl), with the wall of the simulation (MXH_modes > 1)
+    input_tglfs_dual = TurbulentTransport.InputTGLF(eqt_ad, cp1d_ad, cp_gridpoints, turb_par.sat_rule, turb_par.electromagnetic, turb_par.lump_ions;
+        MXH_modes=turb_par.MXH_modes, wall=actor.dd.wall, turb_par.parallel_flow)
 
     if turb_par.model === :TJLF
         # Convert to InputTJLF and run TJLF
