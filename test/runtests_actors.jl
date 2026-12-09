@@ -272,6 +272,23 @@ end
     end
 end
 
+@testset "ActorSOLWidth power fraction" begin
+    # both channels positive and within bounds: unchanged
+    @test FUSE.solwidth_power_fraction(3.0e6, 1.0e6, 0.05) == (0.75, 0.75)
+    # net ion power < 0 (exchange to the electrons): ions keep the minimum fraction
+    Pfrac, Pfrac_raw = FUSE.solwidth_power_fraction(2.23e6, -0.25e6, 0.05)
+    @test Pfrac ≈ 0.95
+    @test Pfrac_raw ≈ 2.23 / 1.98
+    # net electron power < 0
+    @test FUSE.solwidth_power_fraction(-0.1e6, 1.0e6, 0.05)[1] ≈ 0.05
+    # small but positive ion power is floored too
+    @test FUSE.solwidth_power_fraction(0.99e6, 0.01e6, 0.05)[1] ≈ 0.95
+    # no net power across the separatrix
+    Pfrac, Pfrac_raw = FUSE.solwidth_power_fraction(-1.0e6, -1.0e6, 0.05)
+    @test Pfrac ≈ 0.5
+    @test isnan(Pfrac_raw)
+end
+
 @testset "SOL-pedestal separatrix coupling" begin
     ini, act = FUSE.case_parameters(:D3D, :default)
     dd = FUSE.init(ini, act)
@@ -293,32 +310,61 @@ end
     ep1d.electrons.temperature[1] = 100.0
     @test FUSE.couple_separatrix!(actor_ped, dd; relaxation=0.5).Te_sep ≈ 110.0
     @test actor_ped.par.Te_sep ≈ 110.0
-    # Ti_sep: first coupling takes the SOL value, then it is under-relaxed (SOL Te held at the current Te_sep)
+    # Ti_sep: first coupling starts from Te_sep * Ti/Te, then it is under-relaxed (SOL Te held at the current Te_sep)
     ep1d.electrons.temperature[1] = 110.0
-    sep = FUSE.couple_separatrix!(actor_ped, dd; relaxation=0.5, couple_ti=true)
-    @test sep.Ti_sep ≈ 200.0
+    par = actor_ped.par
+    Ti_sep0 = 110.0 * FUSE.ti_te_ratio(dd.core_profiles.profiles_1d[], par.T_ratio_pedestal, par.rho_nml, par.rho_ped)
+    sep = FUSE.couple_separatrix!(actor_ped, dd; relaxation=1.0, relaxation_ti=0.5, couple_ti=true)
+    @test sep.Ti_sep ≈ Ti_sep0 + 0.5 * (200.0 - Ti_sep0)
     @test sep.Te_sep ≈ 110.0
     ep1d.t_i_average[1] = 160.0
-    @test FUSE.couple_separatrix!(actor_ped, dd; relaxation=0.5, couple_ti=true).Ti_sep ≈ 180.0
+    Ti_sep1 = sep.Ti_sep + 0.5 * (160.0 - sep.Ti_sep)
+    @test FUSE.couple_separatrix!(actor_ped, dd; relaxation=0.5, couple_ti=true).Ti_sep ≈ Ti_sep1
     @test_throws AssertionError FUSE.couple_separatrix!(actor_ped, dd; relaxation=0.0)
+    @test_throws AssertionError FUSE.couple_separatrix!(actor_ped, dd; relaxation_ti=0.0, couple_ti=true)
+    # with relaxation_ti=1 a Ti_sep that was not set takes the SOL value
+    actor_ped.par.Ti_sep = missing
+    @test FUSE.couple_separatrix!(actor_ped, dd; couple_ti=true).Ti_sep ≈ 160.0
+    actor_ped.par.Ti_sep = Ti_sep1
+
+    # relative gap to the SOL separatrix temperatures (SOL Te=110, Ti=160)
+    @test FUSE.separatrix_residual(actor_ped, dd) ≈ 0.0
+    @test FUSE.separatrix_residual(actor_ped, dd; couple_ti=true) ≈ abs(160.0 - Ti_sep1) / Ti_sep1
+    ep1d.electrons.temperature[1] = 121.0
+    @test FUSE.separatrix_residual(actor_ped, dd) ≈ 0.1
+    ep1d.electrons.temperature[1] = 110.0
 
     # Te_sep changed after construction must reach the sub-pedestal actors at the next step
     FUSE.sync_separatrix!(actor_ped)
     for sub_actor in (actor_ped.eped_actor, actor_ped.wped_actor, actor_ped.analytic_actor)
         @test sub_actor.par.Te_sep ≈ 110.0
-        @test sub_actor.par.Ti_sep ≈ 180.0
+        @test sub_actor.par.Ti_sep ≈ Ti_sep1
     end
     FUSE.finalize(FUSE.step(actor_ped))
     cp1d = dd.core_profiles.profiles_1d[]
     @test cp1d.electrons.temperature[end] ≈ 110.0 rtol = 0.2
-    @test cp1d.t_i_average[end] ≈ 180.0 rtol = 0.2
-    @test FUSE.separatrix_ti(actor_ped.par, 1.0) ≈ 180.0
+    @test cp1d.t_i_average[end] ≈ Ti_sep1 rtol = 0.2
+    @test FUSE.separatrix_ti(actor_ped.par, 1.0) ≈ Ti_sep1
     actor_ped.par.Ti_sep = missing
     @test FUSE.separatrix_ti(actor_ped.par, 1.5) ≈ 1.5 * 110.0
 
+    # ActorSOLPedestal: first update takes the SOL Te_sep, then the iterations stop once the gap is closed
+    act.ActorSOL.model = :box
+    actor_solped = FUSE.ActorSOLPedestal(dd, act.ActorSOLPedestal, act, actor_ped; max_iterations=10, relaxation=0.5)
+    @test actor_solped.actor_ped === actor_ped
+    actor_ped.par.Te_sep = 80.0
+    FUSE.finalize(FUSE.step(actor_solped; first_update=true))
+    Te_sep_sol = dd.edge_profiles.profiles_1d[].electrons.temperature[1]
+    @test actor_ped.par.Te_sep ≈ Te_sep_sol rtol = actor_solped.par.convergence_error
+    @test actor_solped.residual < actor_solped.par.convergence_error
+    @test FUSE.separatrix_change(actor_solped) ≈ ((actor_ped.par.Te_sep - 80.0) / 80.0)^2
+    FUSE.finalize(FUSE.step(actor_solped))
+    @test FUSE.separatrix_change(actor_solped) < actor_solped.par.convergence_error^2
+
     # SOL models that do not populate the separatrix are rejected
-    act.ActorStationaryPlasma.couple_sol = true
     act.ActorSOL.model = :none
+    @test_throws AssertionError FUSE.ActorSOLPedestal(dd, act.ActorSOLPedestal, act, actor_ped)
+    act.ActorStationaryPlasma.couple_sol = true
     @test_throws AssertionError FUSE.ActorStationaryPlasma(dd, act.ActorStationaryPlasma, act)
 
 @testset "ActorEquilibrium vacuum slices" begin
