@@ -9,9 +9,8 @@ import GACODE
 #
 #   :ratio       Ti_ped = r * Te_ped                                      (r from `T_ratio_pedestal`)
 #   :increment   Ti_ped - Ti_sep = r * (Te_ped - Te_sep)
-#   :heat_flux   pedestal power balance, ΔT = Q Δr / (e n χ S), with χi/χe = `chi_i_over_chi_e`
-#   :fingerprint pedestal power balance with χi = χi_neo + f χe, where f is the turbulent χi/χe
-#                of the dominant pedestal mode (`fingerprint_mode`)
+#   :fingerprint pedestal power balance, ΔT = Q Δr / (e n χ S), with χi = χi_neo + f χe, where χi_neo is
+#                Chang-Hinton and f is the turbulent χi/χe of the dominant pedestal mode (`fingerprint_mode`)
 #
 # For EPED-like models the electron χ is not a free parameter: it is the one that makes the
 # separatrix + pedestal temperature increments match the predicted pedestal pressure.
@@ -42,8 +41,8 @@ const PEDESTAL_FINGERPRINTS = Dict{Symbol,@NamedTuple{chi_i_over_chi_e::Float64,
 Collects what is needed to split the pedestal pressure between electrons and ions according to `par.Ti_ped_model`.
 
 `rho_top` is the pedestal top in rho_tor_norm and `Ti_over_Te` the ratio from `T_ratio_pedestal`.
-For `:heat_flux` and `:fingerprint` the power crossing the pedestal top, densities and flux-surface area
-at mid-pedestal, the pedestal radial extent (in minor radius) and, if requested, the neoclassical ion χ are evaluated.
+For `:fingerprint` the power crossing the pedestal top, densities and flux-surface area at mid-pedestal,
+the pedestal radial extent (in minor radius) and the neoclassical ion χ are evaluated.
 
 Returns a NamedTuple to be used with `pedestal_temperatures` (pressure closure) or `pedestal_ti` (Te_ped given).
 """
@@ -61,17 +60,10 @@ function pedestal_ti_split(dd::IMAS.DD, par, rho_top::Real, Ti_over_Te::Real; wa
     Qe = NaN
     Qi = NaN
 
-    if model ∈ (:heat_flux, :fingerprint)
-        if model == :heat_flux
-            f = Float64(par.chi_i_over_chi_e)
-            @assert f > 0.0 "Ti_ped_model=:heat_flux requires chi_i_over_chi_e > 0"
-        elseif par.fingerprint_mode == :custom
-            f = Float64(par.chi_i_over_chi_e)
-        else
-            fp = PEDESTAL_FINGERPRINTS[par.fingerprint_mode]
-            f = fp.chi_i_over_chi_e
-            De_over_chi_e_expected = fp.De_over_chi_e
-        end
+    if model == :fingerprint
+        fp = PEDESTAL_FINGERPRINTS[par.fingerprint_mode]
+        f = fp.chi_i_over_chi_e
+        De_over_chi_e_expected = fp.De_over_chi_e
 
         cp1d = dd.core_profiles.profiles_1d[]
         eqt = dd.equilibrium.time_slice[]
@@ -98,10 +90,7 @@ function pedestal_ti_split(dd::IMAS.DD, par, rho_top::Real, Ti_over_Te::Real; wa
         ae = Qe * dr / (IMAS.mks.e * ne_mid * surface)
         ai = Qi * dr / (IMAS.mks.e * ni_mid * surface)
 
-        if model == :fingerprint && par.chi_i_neo_model == :changhinton
-            chi_i_neo = chi_i_neo_changhinton(eqt, cp1d, rho_mid; warn)
-        end
-        @assert f > 0.0 || chi_i_neo > 0.0 "Ti_ped_model=:fingerprint requires either a turbulent χi/χe > 0 or a neoclassical χi (chi_i_neo_model=:changhinton)"
+        chi_i_neo = chi_i_neo_changhinton(eqt, cp1d, rho_mid; warn)
 
         # particle diffusivity at mid-pedestal (only used as a fingerprint consistency check)
         Γe = IMAS.interp1d(rho, total_source.electrons.particles_inside)(rho_top)
@@ -157,7 +146,7 @@ add up to the pressure increment `Pstar = ne ΔTe + ni ΔTi` [eV m⁻³], i.e. t
 
     Pstar f χe² + (Pstar χi_neo - ne ae f - ni ai) χe - ne ae χi_neo = 0
 
-Returns `NaN` if there is no positive solution.
+Returns `NaN` if `Pstar <= 0`.
 """
 function pedestal_chi_e(Pstar::Real, ne::Real, ni::Real, ae::Real, ai::Real, chi_i_neo::Real, f::Real)
     if Pstar <= 0.0
@@ -166,16 +155,9 @@ function pedestal_chi_e(Pstar::Real, ne::Real, ni::Real, ae::Real, ai::Real, chi
     A = Pstar * f
     B = Pstar * chi_i_neo - ne * ae * f - ni * ai
     C = -ne * ae * chi_i_neo
-    if A > 0.0
-        # A > 0 and C <= 0: there is always one and only one positive root
-        sq = sqrt(B^2 - 4.0 * A * C)
-        return B < 0.0 ? (-B + sq) / (2.0 * A) : 2.0 * C / (-B - sq)
-    elseif B > 0.0
-        # f = 0: only neoclassical ion transport, solution exists if ions alone do not exceed Pstar
-        return -C / B
-    else
-        return NaN
-    end
+    # A > 0 and C <= 0: there is always one and only one positive root
+    sq = sqrt(B^2 - 4.0 * A * C)
+    return B < 0.0 ? (-B + sq) / (2.0 * A) : 2.0 * C / (-B - sq)
 end
 
 """
@@ -183,7 +165,7 @@ end
 
 Pedestal-top Te and Ti [eV] such that `e (ne_ped Te_ped + ni_ped Ti_ped) = p_ped` [Pa], split according to `split.model`.
 
-Returns `(Te_ped, Ti_ped, chi_e, chi_i)`, with the diffusivities only defined for `:heat_flux` and `:fingerprint`.
+Returns `(Te_ped, Ti_ped, chi_e, chi_i)`, with the diffusivities only defined for `:fingerprint`.
 """
 function pedestal_temperatures(split::NamedTuple, p_ped::Real, ne_ped::Real, ni_ped::Real)
     p = p_ped / IMAS.mks.e # eV m⁻³
@@ -200,14 +182,14 @@ function pedestal_temperatures(split::NamedTuple, p_ped::Real, ne_ped::Real, ni_
         Te_ped = split.Te_sep + ΔTe
         Ti_ped = split.Ti_sep + split.Ti_over_Te * ΔTe
 
-    elseif split.model ∈ (:heat_flux, :fingerprint)
+    elseif split.model == :fingerprint
         chi_e = pedestal_chi_e(Pstar, ne_ped, ni_ped, split.ae, split.ai, split.chi_i_neo, split.f)
         chi_i = split.chi_i_neo + split.f * chi_e
         Te_ped = split.Te_sep + split.ae / chi_e
         Ti_ped = split.Ti_sep + split.ai / chi_i
 
     else
-        error("Ti_ped_model can only be :ratio, :increment, :heat_flux, or :fingerprint")
+        error("Ti_ped_model can only be :ratio, :increment, or :fingerprint")
     end
 
     if Pstar <= 0.0 || !isfinite(Te_ped) || !isfinite(Ti_ped)
@@ -231,7 +213,7 @@ end
 
 Pedestal-top Ti [eV] for a given pedestal-top Te [eV] (for models that set Te_ped directly, like WPED).
 
-For `:heat_flux` and `:fingerprint` the electron χ is the one that carries `split.Qe` at the given `Te_ped - Te_sep`.
+For `:fingerprint` the electron χ is the one that carries `split.Qe` at the given `Te_ped - Te_sep`.
 
 Returns `(Ti_ped, chi_e, chi_i)`
 """
@@ -244,12 +226,12 @@ function pedestal_ti(split::NamedTuple, Te_ped::Real)
         return (Ti_ped=Te_ped * split.Ti_sep / split.Te_sep, chi_e=NaN, chi_i=NaN)
     elseif split.model == :increment
         return (Ti_ped=split.Ti_sep + split.Ti_over_Te * ΔTe, chi_e=NaN, chi_i=NaN)
-    elseif split.model ∈ (:heat_flux, :fingerprint)
+    elseif split.model == :fingerprint
         chi_e = split.ae / ΔTe
         chi_i = split.chi_i_neo + split.f * chi_e
         return (Ti_ped=split.Ti_sep + split.ai / chi_i, chi_e=chi_e, chi_i=chi_i)
     else
-        error("Ti_ped_model can only be :ratio, :increment, :heat_flux, or :fingerprint")
+        error("Ti_ped_model can only be :ratio, :increment, or :fingerprint")
     end
 end
 
@@ -257,7 +239,7 @@ end
     pedestal_ti_split_result(split::NamedTuple, temperatures::NamedTuple, Ti_ped_history::Vector{Float64}=[temperatures.Ti_ped])
 
 Merges the split inputs with the resulting pedestal temperatures, the inferred De/χe (fingerprint consistency check),
-and the trial Ti_ped of each evaluation of the self-consistent exchange/χi_neo solve (see `Ti_ped_self_consistent`)
+and the trial Ti_ped of each evaluation of the self-consistent exchange/χi_neo solve (EPED-like models with `Ti_ped_model=:fingerprint`)
 """
 function pedestal_ti_split_result(split::NamedTuple, temperatures::NamedTuple, Ti_ped_history::Vector{Float64}=[Float64(temperatures.Ti_ped)])
     De_over_chi_e = split.De / temperatures.chi_e

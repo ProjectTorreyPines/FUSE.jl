@@ -11,26 +11,16 @@ import EPEDNN
     Te_sep::Entry{T} = Entry{T}("eV", "Separatrix electron temperature"; default=80.0, check=x -> @assert x > 0 "Te_sep must be > 0")
     Ti_sep::Entry{T} = Entry{T}("eV", "Separatrix ion temperature (if not set, Ti_sep = Te_sep * Ti/Te from `T_ratio_pedestal`)"; check=x -> @assert x > 0 "Ti_sep must be > 0")
     Ti_ped_model::Switch{Symbol} = Switch{Symbol}(
-        [:ratio, :increment, :heat_flux, :fingerprint],
+        [:ratio, :increment, :fingerprint],
         "-",
         "Split of the pedestal pressure between Te_ped and Ti_ped: `:ratio` Ti_ped = r Te_ped; `:increment` Ti_ped-Ti_sep = r (Te_ped-Te_sep) (r from `T_ratio_pedestal`); " *
-        "`:heat_flux` pedestal power balance with χi/χe = `chi_i_over_chi_e`; `:fingerprint` pedestal power balance with χi = χi_neo + f χe (f from `fingerprint_mode`)";
+        "`:fingerprint` pedestal power balance with χi = χi_neo + f χe (χi_neo from Chang-Hinton, f from `fingerprint_mode`)";
         default=:ratio)
     fingerprint_mode::Switch{Symbol} = Switch{Symbol}(
-        [:MHD, :MTM, :ETG, :ITG_TEM, :custom],
+        [:MHD, :MTM, :ETG, :ITG_TEM],
         "-",
-        "Dominant pedestal transport mode for `Ti_ped_model=:fingerprint`, setting the turbulent χi/χe (MHD-like=1, MTM=ETG=0.1, ITG/TEM=2, `:custom`=`chi_i_over_chi_e`)";
+        "Dominant pedestal transport mode for `Ti_ped_model=:fingerprint`, setting the turbulent χi/χe (MHD-like=1, MTM=ETG=0.1, ITG/TEM=2)";
         default=:MHD)
-    chi_i_over_chi_e::Entry{T} = Entry{T}(
-        "-",
-        "Pedestal χi/χe for `Ti_ped_model=:heat_flux`, and turbulent χi/χe for `Ti_ped_model=:fingerprint` with `fingerprint_mode=:custom`";
-        default=1.0,
-        check=x -> @assert x >= 0.0 "chi_i_over_chi_e must be >= 0")
-    chi_i_neo_model::Switch{Symbol} = Switch{Symbol}([:changhinton, :none], "-", "Neoclassical ion χ added to the turbulent one for `Ti_ped_model=:fingerprint`"; default=:changhinton)
-    Ti_ped_self_consistent::Entry{Bool} = Entry{Bool}(
-        "-",
-        "For `Ti_ped_model=:heat_flux|:fingerprint` with EPED-like models: solve (bracketed bisection) for the Ti_ped that is consistent with the collisional exchange source and χi_neo recomputed on the resulting profiles. Note that the core profiles are shifted with the pedestal and do not otherwise respond";
-        default=false)
     ip_from::Switch{Symbol} = switch_get_from(:ip)
     βn_from::Switch{Symbol} = switch_get_from(:βn)
     ne_from::Switch{Symbol} = switch_get_from(:ne_ped)
@@ -41,11 +31,6 @@ import EPEDNN
     width_coefficient::Entry{T} = Entry{T}("-", "Pedestal width coefficient, C2, w_ped=C2*beta_p,ped^gamma"; default=0.0)
     height_coefficient::Entry{T} = Entry{T}("-", "Pedestal height coefficient, C1, beta_p,ped=C1*w_ped^(3/4)/ip_norm^(1/3)"; default=0.0)
     ped_factor::Entry{T} = Entry{T}("-", "Pedestal height multiplier (width is scaled by sqrt of this factor)"; default=1.0, check=x -> @assert x > 0 "ped_factor must be > 0")
-    βn_value::Entry{T} = Entry{T}(
-        "-",
-        "βn used by `:hiped_MASTU`, held fixed (e.g. through the iterations of ActorStationaryPlasma). If not set, βn is taken from `βn_from`. " *
-        "With the βn of the current profiles the pedestal feeds back on itself through the core (βp,ped ∝ βn³), which can make the stationary iterations unstable";
-        check=x -> @assert x > 0 "βn_value must be > 0")
 end
 
 mutable struct ActorAnalyticPedestal{D,P} <: SingleAbstractActor{D,P}
@@ -69,7 +54,7 @@ against experimental data from MAST and NSTX spherical tokamaks.
 Available models:
 - `:TE_MAST`: MAST-like scaling with w_ped ~ βp_ped^0.5
 - `:TE_NSTX`: NSTX-like scaling with w_ped ~ βp_ped^1.0  
-- `:hiped_MASTU`: MAST-U scaling based on βn relationship (βn from `βn_from`, or held at `βn_value` if set)
+- `:hiped_MASTU`: MAST-U scaling based on βn relationship
 
 Key outputs:
 - Pedestal pressure (pped) in EPED units (MPa)
@@ -108,7 +93,7 @@ function _step(actor::ActorAnalyticPedestal{D,P}) where {D<:Real,P<:Real}
     ne09 = IMAS.get_from(dd, Val(:ne_ped), par.ne_from, rho09)
     neped = ne09 * tanh_width_to_09_factor
     zeffped = IMAS.get_from(dd, Val(:zeff_ped), par.zeff_from, rho09)
-    βn = ismissing(par, :βn_value) ? IMAS.get_from(dd, Val(:βn), par.βn_from) : par.βn_value
+    βn = IMAS.get_from(dd, Val(:βn), par.βn_from)
     ip = IMAS.get_from(dd, Val(:ip), par.ip_from)
     Bt = abs(eqt.global_quantities.vacuum_toroidal_field.b0) * eqt.global_quantities.vacuum_toroidal_field.r0 / eqt.boundary.geometric_axis.r
 
@@ -157,7 +142,7 @@ function _step(actor::ActorAnalyticPedestal{D,P}) where {D<:Real,P<:Real}
         actor.pped = 1e-6 * betap_ped * Bp^2 / 2 / IMAS.mks.μ_0
 
     elseif par.model == :hiped_MASTU
-        actor.pped, actor.wped = pedestal_poloidal_βn(dd, βn)
+        actor.pped, actor.wped = pedestal_poloidal_βn(dd)
         actor.pped *= 1e-6  # EPED units
     end
 
@@ -179,23 +164,24 @@ end
 
 
 function pedestal_poloidal_βn_scaling_from_βn(βn::Real)
-    βn = max(min(βn, 3.0),1.0)
+    βn = clamp(βn, 1.0, 3.0)
     return 0.015βn + 0.008βn^3
 end
 
 """
-    pedestal_poloidal_βn(dd::IMAS.DD, βn::Real=@ddtime(dd.core_profiles.global_quantities.beta_tor_norm))
+    pedestal_poloidal_βn(dd::IMAS.DD)
 
 Scaling law to obtain the pedestal pressure for STs according to:
 Figure 1d from Parisi, J. F., et al. "HIPED: Machine Learning Framework for Spherical Tokamak Pedestal Prediction and Optimization." arXiv preprint arXiv:2504.19861 (2025).
 Expression is a refit of that plot
 """
-function pedestal_poloidal_βn(dd::IMAS.DD, βn::Real=@ddtime(dd.core_profiles.global_quantities.beta_tor_norm))
+function pedestal_poloidal_βn(dd::IMAS.DD)
     eqt = dd.equilibrium.time_slice[]
 
     b_poloidal_from_per = IMAS.b_field_poloidal_average(eqt)
 
-    betap_ped = pedestal_poloidal_βn_scaling_from_βn(βn)
+    beta_n_core_profiles = @ddtime dd.core_profiles.global_quantities.beta_tor_norm
+    betap_ped = pedestal_poloidal_βn_scaling_from_βn(beta_n_core_profiles)
 
     width = 0.11 * sqrt(betap_ped)
     pped = betap_ped * b_poloidal_from_per^2 / (2 * IMAS.mks.μ_0)

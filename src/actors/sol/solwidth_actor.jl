@@ -4,17 +4,12 @@
 @actor_parameters_struct ActorSOLWidth{T} begin
     model::Switch{Symbol} = Switch{Symbol}([:HD, :HD2T, :SSF, :SSF2T, :SSF2TFLUX], "-", "solwidth model (HD2T, SSF2T, SSF2TFLUX solve for Ti_sep; HD and SSF assume Ti=2Te)"; default=:SSF2T)
     solwidth_path::Entry{String} = Entry{String}("-", "Directory holding the `solwidth` package (e.g. CTCModeling/modules/sol-width-model), added to Python's sys.path. Leave empty if solwidth is pip-installed"; default="")
-    Psol::Entry{T} = Entry{T}("W", "Power across the separatrix (defaults to IMAS.power_sol when not set)")
-    ne_sep::Entry{T} = Entry{T}("m^-3", "Separatrix electron density given to the model (defaults to core_profiles ne at rho=1 when not set)")
-    topology::Switch{Symbol} = Switch{Symbol}([:auto, :LSN, :USN, :DN], "-", "Magnetic topology (:auto derives it from the x-points lying on the LCFS)"; default=:auto)
-    min_power_fraction::Entry{T} = Entry{T}(
-        "-",
-        "Minimum fraction of Psol given to each of electrons and ions (Pfrac is clamped to [f, 1-f]). Keeps the two-temperature models solvable when collisional exchange makes the net ion (or electron) power across the separatrix ≤ 0";
-        default=0.05,
-        check=x -> @assert 0.0 < x < 0.5 "min_power_fraction must be in (0, 0.5)")
-    error_on_failure::Entry{Bool} = Entry{Bool}("-", "Throw an error (instead of a warning) when the solwidth solver does not converge"; default=false)
     verbose::Entry{Bool} = act_common_parameters(; verbose=false)
 end
+
+# minimum fraction of Psol given to each of electrons and ions: keeps the two-temperature models solvable
+# when collisional exchange makes the net ion (or electron) power across the separatrix ≤ 0
+const SOLWIDTH_MIN_POWER_FRACTION = 0.05
 
 mutable struct ActorSOLWidth{D,P} <: SingleAbstractActor{D,P}
     dd::IMAS.dd{D}
@@ -30,13 +25,14 @@ Couples to the `solwidth` reduced SOL-width models (CTCModeling/modules/sol-widt
 HD, HD2T, SSF, SSF2T, SSF2TFLUX) through PythonCall.
 
 Global plasma parameters (Rmaj, Rmin, κ, δ, Ip, Btor, Psol and its electron fraction, Zeff, Aeff,
-topology) and the separatrix density are taken from `dd` and solved by `solwidth.solve_one`.
+topology from the x-points on the LCFS) and the separatrix density (core_profiles ne at rho=1) are taken
+from `dd` and solved by `solwidth.solve_one`.
 The model returns the upstream (separatrix) and target temperatures and the SOL widths (λq, λn, ...).
 
 Note that `ne_sep` is an *input* of the solwidth models: they predict `Te_sep`, `Ti_sep` at that density.
 
 The electron fraction of Psol (`Pfrac`) is the net electron power across the separatrix over the electron + ion one.
-It is clamped to `[min_power_fraction, 1 - min_power_fraction]` (with a warning), since ion-electron exchange in the
+It is clamped to `[$(SOLWIDTH_MIN_POWER_FRACTION), $(1 - SOLWIDTH_MIN_POWER_FRACTION)]` (with a warning), since ion-electron exchange in the
 edge can make the net ion (or electron) power ≤ 0, for which the two-temperature models have no solution.
 
 Requires `using PythonCall` (which loads the FUSE `PythonCallExt` extension) with a Python that has numpy and scipy, e.g.:
@@ -54,12 +50,12 @@ Requires `using PythonCall` (which loads the FUSE `PythonCallExt` extension) wit
     ActorPedestal as the separatrix boundary condition by ActorSOLPedestal (under-relaxed by `act.ActorSOLPedestal.relaxation`,
     and iterated within each pass up to `act.ActorSOLPedestal.max_iterations` times).
 
-    By default only `Te_sep` is fed back, and the pedestal sets `Ti_sep = Te_sep * Ti/Te` from
-    `act.ActorPedestal.T_ratio_pedestal`. Set `act.ActorSOLPedestal.couple_ti = true` to also use the
-    solwidth `Ti_sep` as the pedestal separatrix Ti (with the default `act.ActorPedestal.Ti_ped_model=:ratio`
-    this is the separatrix point only, the pedestal Ti height still follows `T_ratio_pedestal`). Note that HD and SSF assume Ti=2Te; HD2T, SSF2T and SSF2TFLUX solve for `Ti_sep`.
-    To also let the pedestal-top Ti differ from Te, set `act.ActorPedestal.Ti_ped_model` to `:increment`,
-    `:heat_flux` or `:fingerprint` (see ActorPedestal).
+    HD2T, SSF2T and SSF2TFLUX solve for `Ti_sep`, which is then also used as the pedestal separatrix Ti
+    (with the default `act.ActorPedestal.Ti_ped_model=:ratio` this is the separatrix point only, the pedestal Ti
+    height still follows `T_ratio_pedestal`). HD and SSF assume Ti=2Te, so only `Te_sep` is fed back and the
+    pedestal sets `Ti_sep = Te_sep * Ti/Te` from `act.ActorPedestal.T_ratio_pedestal`.
+    To also let the pedestal-top Ti differ from Te, set `act.ActorPedestal.Ti_ped_model` to `:increment`
+    or `:fingerprint` (see ActorPedestal).
 """
 function ActorSOLWidth(dd::IMAS.dd, act::ParametersAllActors; kw...)
     actor = ActorSOLWidth(dd, act.ActorSOLWidth; kw...)
@@ -132,25 +128,21 @@ function _step(actor::ActorSOLWidth)
     eqt = dd.equilibrium.time_slice[]
     cp1d = dd.core_profiles.profiles_1d[]
 
-    Psol_par = getproperty(par, :Psol, missing)
-    Psol = ismissing(Psol_par) ? IMAS.power_sol(dd.core_sources, cp1d) : Float64(Psol_par)
+    Psol = IMAS.power_sol(dd.core_sources, cp1d)
 
     total_source = IMAS.total_sources(dd.core_sources, cp1d; time0=dd.global_time, fields=[:power_inside, :total_ion_power_inside])
     power_electrons = total_source.electrons.power_inside[end]
     power_ions = total_source.total_ion_power_inside[end]
-    Pfrac, Pfrac_raw = solwidth_power_fraction(power_electrons, power_ions, par.min_power_fraction)
+    Pfrac, Pfrac_raw = solwidth_power_fraction(power_electrons, power_ions, SOLWIDTH_MIN_POWER_FRACTION)
     if Pfrac != Pfrac_raw
-        @warn @sprintf("ActorSOLWidth: electron fraction of the power across the separatrix Pe/(Pe+Pi) = %.3f (Pe = %.3f MW, Pi = %.3f MW) clamped to %.3f (min_power_fraction = %.3f)",
-            Pfrac_raw, power_electrons / 1e6, power_ions / 1e6, Pfrac, par.min_power_fraction) maxlog = 10
+        @warn @sprintf("ActorSOLWidth: electron fraction of the power across the separatrix Pe/(Pe+Pi) = %.3f (Pe = %.3f MW, Pi = %.3f MW) clamped to %.3f",
+            Pfrac_raw, power_electrons / 1e6, power_ions / 1e6, Pfrac) maxlog = 10
     end
 
-    ne_sep_par = getproperty(par, :ne_sep, missing)
-    ne_sep = ismissing(ne_sep_par) ? cp1d.electrons.density_thermal[end] : Float64(ne_sep_par)
+    ne_sep = cp1d.electrons.density_thermal[end]
 
     r_out = eqt.profiles_1d.r_outboard[end]
     r_in = eqt.profiles_1d.r_inboard[end]
-
-    topology = par.topology == :auto ? _solwidth_topology(eqt) : string(par.topology)
 
     actor.inputs = Dict{String,Any}(
         "name" => "FUSE t=$(dd.global_time)",
@@ -165,14 +157,13 @@ function _step(actor::ActorSOLWidth)
         "nsep" => ne_sep,
         "Zeff" => cp1d.zeff[end],
         "Aeff" => IMAS.A_effective(cp1d),
-        "magnetic_topology" => topology
+        "magnetic_topology" => _solwidth_topology(eqt)
     )
 
     actor.result = _solwidth_solve(string(par.model), actor.inputs, par.solwidth_path)
 
     if !actor.result["success"]
-        msg = "ActorSOLWidth: solwidth $(par.model) did not converge [$(strip(actor.result["message"]))], residual norm = $(actor.result["residual_norm"])"
-        par.error_on_failure ? error(msg) : @warn msg
+        @warn "ActorSOLWidth: solwidth $(par.model) did not converge [$(strip(actor.result["message"]))], residual norm = $(actor.result["residual_norm"])"
     end
 
     if par.verbose
@@ -199,6 +190,9 @@ function _finalize(actor::ActorSOLWidth)
         @assert ep1d.grid.rho_pol_norm[1] == 1.0 "ep1d.grid.rho_pol_norm = $(ep1d.grid.rho_pol_norm)"
         ep1d.electrons.density[1] = ne_sep
         ep1d.electrons.temperature[1] = result["Te_sep"]
+        if ismissing(ep1d, :t_i_average)
+            ep1d.t_i_average = fill(NaN, length(ep1d.grid.rho_pol_norm))
+        end
         ep1d.t_i_average[1] = result["Ti_sep"]
     end
 

@@ -2,10 +2,6 @@
 #  ActorSOLPedestal  #
 #= ================ =#
 @actor_parameters_struct ActorSOLPedestal{T} begin
-    couple_ti::Entry{Bool} = Entry{Bool}(
-        "-",
-        "Also use the SOL separatrix Ti as ActorPedestal `Ti_sep` (only the separatrix point: the pedestal Ti height still follows `T_ratio_pedestal`)";
-        default=false)
     relaxation::Entry{T} = Entry{T}(
         "-",
         "Under-relaxation of Te_sep (and Ti_sep) toward the SOL values: Te_sep ← Te_sep + α (Te_sep_SOL - Te_sep). With `step(actor; first_update=true)` the first update takes the SOL Te_sep (α=1). A Ti_sep that was not set starts from Te_sep * Ti/Te and is always under-relaxed";
@@ -16,12 +12,10 @@
         "Max number of SOL → pedestal iterations per step (core profiles held fixed, exchange source updated): 1 = a single SOL/pedestal update";
         default=1,
         check=x -> @assert x >= 1 "max_iterations must be >= 1")
-    convergence_error::Entry{T} = Entry{T}(
-        "-",
-        "The SOL → pedestal iterations stop when the relative gap |T_sep_SOL - T_sep| / T_sep of Te_sep (and Ti_sep) is below this value";
-        default=1E-2,
-        check=x -> @assert x > 0.0 "convergence_error must be > 0")
 end
+
+# the SOL → pedestal iterations stop when the relative gap |T_sep_SOL - T_sep| / T_sep is below this value
+const SOL_PEDESTAL_CONVERGENCE = 1E-2
 
 mutable struct ActorSOLPedestal{D,P} <: CompoundAbstractActor{D,P}
     dd::IMAS.DD{D}
@@ -32,7 +26,6 @@ mutable struct ActorSOLPedestal{D,P} <: CompoundAbstractActor{D,P}
     Te_sep_before::P # Te_sep before the last step
     Ti_sep_before::Union{Missing,P} # Ti_sep before the last step
     residual::Float64 # relative gap to the SOL separatrix temperatures at the last SOL evaluation
-    iterations::Int # SOL → pedestal iterations done in the last step
 end
 
 """
@@ -41,13 +34,13 @@ end
 Couples a scrape-off layer model (ActorSOL) to the pedestal (ActorPedestal) through the separatrix temperatures.
 
 The SOL model is run with the current core profiles and sources, and its separatrix Te (`dd.edge_profiles`
-at `rho_pol_norm=1`) is used as the ActorPedestal `Te_sep`, under-relaxed by `relaxation`. With `couple_ti=true`
-the SOL separatrix Ti is also passed as `Ti_sep` (separatrix point only), starting from `Te_sep * Ti/Te`
-and under-relaxed by `relaxation`.
+at `rho_pol_norm=1`) is used as the ActorPedestal `Te_sep`, under-relaxed by `relaxation`. If the SOL model
+solves for the separatrix Ti (ActorSOLWidth with HD2T, SSF2T or SSF2TFLUX) it is also passed as `Ti_sep`
+(separatrix point only), starting from `Te_sep * Ti/Te` and under-relaxed by `relaxation`.
 
 With `max_iterations > 1` the SOL and pedestal actors are iterated (with the core profiles fixed and the
 ion-electron exchange source updated in between) until the separatrix temperatures agree with the SOL
-model within `convergence_error`. The pedestal is always applied to the core profiles from before the
+model within $(SOL_PEDESTAL_CONVERGENCE). The pedestal is always applied to the core profiles from before the
 step, so repeated pedestal updates do not drift the profiles.
 
 Only pedestal models that use `Te_sep` (`:EPED`, `:WPED`, `:analytic`, `:dynamic`) are affected.
@@ -87,7 +80,7 @@ function ActorSOLPedestal(dd::IMAS.DD, par::FUSEparameters__ActorSOLPedestal, ac
     end
     actor_sol = ActorSOL(dd, act.ActorSOL, act)
 
-    return ActorSOLPedestal(dd, par, act, actor_sol, actor_ped, actor_ped.par.Te_sep, getproperty(actor_ped.par, :Ti_sep, missing), NaN, 0)
+    return ActorSOLPedestal(dd, par, act, actor_sol, actor_ped, actor_ped.par.Te_sep, getproperty(actor_ped.par, :Ti_sep, missing), NaN)
 end
 
 """
@@ -98,7 +91,7 @@ Iterates SOL → separatrix coupling → pedestal (at most `max_iterations` time
 Between iterations the ion-electron exchange source is recomputed on the profiles left by the pedestal:
 this is what lets the SOL model see how the separatrix Ti/Te changes the electron/ion split of the power
 crossing the separatrix. The iterations stop when the separatrix temperatures agree with the SOL model
-within `convergence_error`, in which case the pedestal was last run with the current separatrix values.
+within `SOL_PEDESTAL_CONVERGENCE`, in which case the pedestal was last run with the current separatrix values.
 
 With `first_update=true` the first Te_sep update takes the SOL value (α=1); all other updates are under-relaxed by `relaxation`.
 """
@@ -106,6 +99,7 @@ function _step(actor::ActorSOLPedestal; first_update::Bool=false)
     dd = actor.dd
     par = actor.par
     actor_ped = actor.actor_ped
+    couple_ti = solves_separatrix_ti(actor.actor_sol.SOL_actor)
 
     actor.Te_sep_before = actor_ped.par.Te_sep
     actor.Ti_sep_before = getproperty(actor_ped.par, :Ti_sep, missing)
@@ -115,20 +109,18 @@ function _step(actor::ActorSOLPedestal; first_update::Bool=false)
     cp1d_base = par.max_iterations > 1 ? deepcopy(dd.core_profiles.profiles_1d[]) : nothing
 
     residual = Inf
-    iterations = 0
     for k in 1:par.max_iterations
-        iterations = k
         if k > 1
             # the pedestal changed the edge temperatures: update the exchange source used for the SOL power split
             IMAS.collisional_exchange_source!(dd)
         end
         finalize(step(actor.actor_sol))
-        residual = separatrix_residual(actor_ped, dd; par.couple_ti)
-        if k > 1 && residual < par.convergence_error
+        residual = separatrix_residual(actor_ped, dd; couple_ti)
+        if k > 1 && residual < SOL_PEDESTAL_CONVERGENCE
             break
         end
         α = (first_update && k == 1) ? 1.0 : par.relaxation
-        couple_separatrix!(actor_ped, dd; relaxation=α, relaxation_ti=par.relaxation, par.couple_ti)
+        couple_separatrix!(actor_ped, dd; relaxation=α, relaxation_ti=par.relaxation, couple_ti)
         if k > 1
             cp1d = dd.core_profiles.profiles_1d[]
             empty!(cp1d)
@@ -137,10 +129,9 @@ function _step(actor::ActorSOLPedestal; first_update::Bool=false)
         finalize(step(actor_ped))
     end
     actor.residual = IMAS.force_float64(residual)
-    actor.iterations = iterations
 
-    if par.max_iterations > 1 && residual >= par.convergence_error
-        @warn "ActorSOLPedestal: SOL → pedestal iterations did not converge in $(par.max_iterations) iterations (relative gap to the SOL separatrix temperatures = $(round(residual; sigdigits=3)), threshold = $(par.convergence_error))"
+    if par.max_iterations > 1 && residual >= SOL_PEDESTAL_CONVERGENCE
+        @warn "ActorSOLPedestal: SOL → pedestal iterations did not converge in $(par.max_iterations) iterations (relative gap to the SOL separatrix temperatures = $(round(residual; sigdigits=3)), threshold = $(SOL_PEDESTAL_CONVERGENCE))"
     end
 
     return actor
@@ -157,7 +148,7 @@ update underestimates that gap)
 function separatrix_change(actor::ActorSOLPedestal)
     par_ped = actor.actor_ped.par
     error = ((par_ped.Te_sep - actor.Te_sep_before) / actor.Te_sep_before)^2
-    if actor.par.couple_ti && !ismissing(actor.Ti_sep_before)
+    if solves_separatrix_ti(actor.actor_sol.SOL_actor) && !ismissing(actor.Ti_sep_before)
         error += ((par_ped.Ti_sep - actor.Ti_sep_before) / actor.Ti_sep_before)^2
     end
     return max(error, actor.residual^2)
@@ -219,3 +210,12 @@ function couple_separatrix!(actor_ped::ActorPedestal, dd::IMAS.DD; relaxation::R
 
     return (Te_sep=par.Te_sep, Ti_sep=getproperty(par, :Ti_sep, missing))
 end
+
+"""
+    solves_separatrix_ti(SOL_actor)
+
+Whether the SOL model solves for the separatrix Ti, which is then coupled to the pedestal as `Ti_sep`
+(HD and SSF assume Ti = 2Te, and the other SOL models do not set Ti)
+"""
+solves_separatrix_ti(SOL_actor::ActorSOLWidth) = SOL_actor.par.model ∈ (:HD2T, :SSF2T, :SSF2TFLUX)
+solves_separatrix_ti(::Any) = false

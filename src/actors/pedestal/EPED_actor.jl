@@ -12,26 +12,16 @@ import EPEDNN
     Te_sep::Entry{T} = Entry{T}("eV", "Separatrix electron temperature"; default=80.0, check=x -> @assert x > 0 "Te_sep must be > 0")
     Ti_sep::Entry{T} = Entry{T}("eV", "Separatrix ion temperature (if not set, Ti_sep = Te_sep * Ti/Te from `T_ratio_pedestal`)"; check=x -> @assert x > 0 "Ti_sep must be > 0")
     Ti_ped_model::Switch{Symbol} = Switch{Symbol}(
-        [:ratio, :increment, :heat_flux, :fingerprint],
+        [:ratio, :increment, :fingerprint],
         "-",
         "Split of the pedestal pressure between Te_ped and Ti_ped: `:ratio` Ti_ped = r Te_ped; `:increment` Ti_ped-Ti_sep = r (Te_ped-Te_sep) (r from `T_ratio_pedestal`); " *
-        "`:heat_flux` pedestal power balance with χi/χe = `chi_i_over_chi_e`; `:fingerprint` pedestal power balance with χi = χi_neo + f χe (f from `fingerprint_mode`)";
+        "`:fingerprint` pedestal power balance with χi = χi_neo + f χe (χi_neo from Chang-Hinton, f from `fingerprint_mode`)";
         default=:ratio)
     fingerprint_mode::Switch{Symbol} = Switch{Symbol}(
-        [:MHD, :MTM, :ETG, :ITG_TEM, :custom],
+        [:MHD, :MTM, :ETG, :ITG_TEM],
         "-",
-        "Dominant pedestal transport mode for `Ti_ped_model=:fingerprint`, setting the turbulent χi/χe (MHD-like=1, MTM=ETG=0.1, ITG/TEM=2, `:custom`=`chi_i_over_chi_e`)";
+        "Dominant pedestal transport mode for `Ti_ped_model=:fingerprint`, setting the turbulent χi/χe (MHD-like=1, MTM=ETG=0.1, ITG/TEM=2)";
         default=:MHD)
-    chi_i_over_chi_e::Entry{T} = Entry{T}(
-        "-",
-        "Pedestal χi/χe for `Ti_ped_model=:heat_flux`, and turbulent χi/χe for `Ti_ped_model=:fingerprint` with `fingerprint_mode=:custom`";
-        default=1.0,
-        check=x -> @assert x >= 0.0 "chi_i_over_chi_e must be >= 0")
-    chi_i_neo_model::Switch{Symbol} = Switch{Symbol}([:changhinton, :none], "-", "Neoclassical ion χ added to the turbulent one for `Ti_ped_model=:fingerprint`"; default=:changhinton)
-    Ti_ped_self_consistent::Entry{Bool} = Entry{Bool}(
-        "-",
-        "For `Ti_ped_model=:heat_flux|:fingerprint` with EPED-like models: solve (bracketed bisection) for the Ti_ped that is consistent with the collisional exchange source and χi_neo recomputed on the resulting profiles. Note that the core profiles are shifted with the pedestal and do not otherwise respond";
-        default=false)
     ip_from::Switch{Symbol} = switch_get_from(:ip)
     βn_from::Switch{Symbol} = switch_get_from(:βn)
     ne_from::Switch{Symbol} = switch_get_from(:ne_ped)
@@ -233,7 +223,7 @@ function __finalize(actor::Union{ActorEPED,ActorAnalyticPedestal})
 
         # Ti_ped consistent with collisional exchange and χi_neo evaluated on the resulting profiles
         T_hi = (p_ped / IMAS.mks.e - ne_ped * split.Te_sep) / ni_ped # Ti_ped for Te_ped = Te_sep
-        if par.Ti_ped_self_consistent && par.Ti_ped_model ∈ (:heat_flux, :fingerprint) && T_hi > split.Ti_sep
+        if par.Ti_ped_model == :fingerprint && T_hi > split.Ti_sep
             residual = T -> begin
                 apply_pedestal!((p_ped / IMAS.mks.e - ni_ped * T) / ne_ped, T)
                 IMAS.collisional_exchange_source!(dd)
@@ -242,7 +232,7 @@ function __finalize(actor::Union{ActorEPED,ActorAnalyticPedestal})
             end
             sol = solve_pedestal_ti(residual, split.Ti_sep, T_hi)
             if !sol.converged
-                @warn "Ti_ped_self_consistent: bisection on Ti_ped ∈ [$(round(split.Ti_sep)), $(round(T_hi))] eV did not converge, Ti_ped=$(round(sol.T)) eV"
+                @warn "Ti_ped_model=:fingerprint: bisection on Ti_ped ∈ [$(round(split.Ti_sep)), $(round(T_hi))] eV did not converge, Ti_ped=$(round(sol.T)) eV"
             end
             # final split evaluated on the profiles at the solution
             apply_pedestal!((p_ped / IMAS.mks.e - ni_ped * sol.T) / ne_ped, sol.T)
@@ -254,7 +244,7 @@ function __finalize(actor::Union{ActorEPED,ActorAnalyticPedestal})
     end
 
     apply_pedestal!(temperatures.Te_ped, temperatures.Ti_ped)
-    if par.Ti_ped_self_consistent && par.Ti_ped_model ∈ (:heat_flux, :fingerprint)
+    if par.Ti_ped_model == :fingerprint
         # leave the exchange source consistent with the final profiles
         IMAS.collisional_exchange_source!(dd)
     end

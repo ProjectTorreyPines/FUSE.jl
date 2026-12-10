@@ -6,7 +6,7 @@
     convergence_error::Entry{T} = Entry{T}("-", "Convergence error threshold (relative change in current and pressure profiles)"; default=5E-2)
     couple_sol::Entry{Bool} = Entry{Bool}(
         "-",
-        "Run ActorSOL at each iteration and use its separatrix Te (and Ti) as the pedestal boundary condition, through ActorSOLPedestal (see `act.ActorSOLPedestal` for Ti coupling, relaxation and iterations)";
+        "Run ActorSOL at each iteration and use its separatrix Te (and Ti) as the pedestal boundary condition, through ActorSOLPedestal (see `act.ActorSOLPedestal` for relaxation and iterations)";
         default=false)
     #== display and debugging parameters ==#
     do_plot::Entry{Bool} = act_common_parameters(; do_plot=false)
@@ -62,7 +62,7 @@ Actors coordinated:
 - **ActorSawteethSource**: Sawtooth crash mixing and q-profile flattening
 - **ActorEquilibrium**: MHD equilibrium solution with updated profiles
 - **ActorSOLPedestal** (only if `couple_sol=true`, in place of ActorPedestal): runs a SOL model (ActorSOL,
-  e.g. `:solwidth` or `:box`) after the sources and uses its separatrix Te (and Ti, with `ActorSOLPedestal.couple_ti`)
+  e.g. `:solwidth` or `:box`) after the sources and uses its separatrix Te (and Ti, if the SOL model solves for it)
   as the pedestal boundary condition, iterating SOL and pedestal within each pass if `ActorSOLPedestal.max_iterations > 1`.
   On the first pass Te_sep takes the SOL value, then it is under-relaxed by `ActorSOLPedestal.relaxation`.
   The relative change of `Te_sep` (and `Ti_sep`) over the pass and the remaining gap to the SOL values
@@ -215,7 +215,7 @@ function _step(actor::ActorStationaryPlasma)
                 @printf(" ϵ pres = %.4f\n", error_pressure)
                 if actor.actor_solped !== nothing
                     @printf("Te_sep = %.1f eV\n", actor.actor_ped.par.Te_sep)
-                    actor.actor_solped.par.couple_ti && @printf("Ti_sep = %.1f eV\n", actor.actor_ped.par.Ti_sep)
+                    solves_separatrix_ti(actor.actor_solped.actor_sol.SOL_actor) && @printf("Ti_sep = %.1f eV\n", actor.actor_ped.par.Ti_sep)
                     @printf("ϵ Tsep = %.4f\n", error_te_sep)
                 end
                 @info("Iteration = $(length(total_error)) , convergence error = $(round(total_error[end],digits = 5)), threshold = $(par.convergence_error)")
