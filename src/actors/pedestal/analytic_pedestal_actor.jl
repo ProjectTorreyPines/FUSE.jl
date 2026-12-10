@@ -41,6 +41,11 @@ import EPEDNN
     width_coefficient::Entry{T} = Entry{T}("-", "Pedestal width coefficient, C2, w_ped=C2*beta_p,ped^gamma"; default=0.0)
     height_coefficient::Entry{T} = Entry{T}("-", "Pedestal height coefficient, C1, beta_p,ped=C1*w_ped^(3/4)/ip_norm^(1/3)"; default=0.0)
     ped_factor::Entry{T} = Entry{T}("-", "Pedestal height multiplier (width is scaled by sqrt of this factor)"; default=1.0, check=x -> @assert x > 0 "ped_factor must be > 0")
+    βn_value::Entry{T} = Entry{T}(
+        "-",
+        "βn used by `:hiped_MASTU`, held fixed (e.g. through the iterations of ActorStationaryPlasma). If not set, βn is taken from `βn_from`. " *
+        "With the βn of the current profiles the pedestal feeds back on itself through the core (βp,ped ∝ βn³), which can make the stationary iterations unstable";
+        check=x -> @assert x > 0 "βn_value must be > 0")
 end
 
 mutable struct ActorAnalyticPedestal{D,P} <: SingleAbstractActor{D,P}
@@ -64,7 +69,7 @@ against experimental data from MAST and NSTX spherical tokamaks.
 Available models:
 - `:TE_MAST`: MAST-like scaling with w_ped ~ βp_ped^0.5
 - `:TE_NSTX`: NSTX-like scaling with w_ped ~ βp_ped^1.0  
-- `:hiped_MASTU`: MAST-U scaling based on βn relationship
+- `:hiped_MASTU`: MAST-U scaling based on βn relationship (βn from `βn_from`, or held at `βn_value` if set)
 
 Key outputs:
 - Pedestal pressure (pped) in EPED units (MPa)
@@ -103,7 +108,7 @@ function _step(actor::ActorAnalyticPedestal{D,P}) where {D<:Real,P<:Real}
     ne09 = IMAS.get_from(dd, Val(:ne_ped), par.ne_from, rho09)
     neped = ne09 * tanh_width_to_09_factor
     zeffped = IMAS.get_from(dd, Val(:zeff_ped), par.zeff_from, rho09)
-    βn = IMAS.get_from(dd, Val(:βn), par.βn_from)
+    βn = ismissing(par, :βn_value) ? IMAS.get_from(dd, Val(:βn), par.βn_from) : par.βn_value
     ip = IMAS.get_from(dd, Val(:ip), par.ip_from)
     Bt = abs(eqt.global_quantities.vacuum_toroidal_field.b0) * eqt.global_quantities.vacuum_toroidal_field.r0 / eqt.boundary.geometric_axis.r
 
@@ -152,7 +157,7 @@ function _step(actor::ActorAnalyticPedestal{D,P}) where {D<:Real,P<:Real}
         actor.pped = 1e-6 * betap_ped * Bp^2 / 2 / IMAS.mks.μ_0
 
     elseif par.model == :hiped_MASTU
-        actor.pped, actor.wped = pedestal_poloidal_βn(dd)
+        actor.pped, actor.wped = pedestal_poloidal_βn(dd, βn)
         actor.pped *= 1e-6  # EPED units
     end
 
@@ -173,25 +178,24 @@ function _finalize(actor::ActorAnalyticPedestal)
 end
 
 
-function pedestal_poloidal_βn_scaling_from_βn(βn::Float64)
-    βn = min(βn, 3.0)
+function pedestal_poloidal_βn_scaling_from_βn(βn::Real)
+    βn = max(min(βn, 3.0),1.0)
     return 0.015βn + 0.008βn^3
 end
 
 """
-    pedestal_poloidal_βn(dd::IMAS.DD)
+    pedestal_poloidal_βn(dd::IMAS.DD, βn::Real=@ddtime(dd.core_profiles.global_quantities.beta_tor_norm))
 
 Scaling law to obtain the pedestal pressure for STs according to:
 Figure 1d from Parisi, J. F., et al. "HIPED: Machine Learning Framework for Spherical Tokamak Pedestal Prediction and Optimization." arXiv preprint arXiv:2504.19861 (2025).
 Expression is a refit of that plot
 """
-function pedestal_poloidal_βn(dd::IMAS.DD)
+function pedestal_poloidal_βn(dd::IMAS.DD, βn::Real=@ddtime(dd.core_profiles.global_quantities.beta_tor_norm))
     eqt = dd.equilibrium.time_slice[]
 
     b_poloidal_from_per = IMAS.b_field_poloidal_average(eqt)
 
-    beta_n_core_profiles = @ddtime dd.core_profiles.global_quantities.beta_tor_norm
-    betap_ped = pedestal_poloidal_βn_scaling_from_βn(beta_n_core_profiles)
+    betap_ped = pedestal_poloidal_βn_scaling_from_βn(βn)
 
     width = 0.11 * sqrt(betap_ped)
     pped = betap_ped * b_poloidal_from_per^2 / (2 * IMAS.mks.μ_0)
