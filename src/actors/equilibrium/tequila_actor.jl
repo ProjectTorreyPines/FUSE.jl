@@ -27,7 +27,8 @@ mutable struct ActorTEQUILA{D,P} <: CompoundAbstractActor{D,P}
     par::OverrideParameters{P,FUSEparameters__ActorTEQUILA{P}}
     act::ParametersAllActors{P}
     shot::Union{Nothing,TEQUILA.Shot}
-    ψbound::D
+    ψbound::Union{Nothing,D}
+    ψbound_time::Float64
     old_boundary_outline_r::Vector{D}
     old_boundary_outline_z::Vector{D}
 end
@@ -55,8 +56,8 @@ Solver workflow:
 4. **Grid mapping**: Converts spectral solution to rectangular R-Z grids for analysis
 
 Solver options:
-- **:picard** (default): TEQUILA's Picard iteration on the Ψ finite-element/Fourier representation
-- **:veq**: VEQ direct solve (arXiv:2606.11821)
+- **:veq** (default): VEQ direct solve (arXiv:2606.11821); the only solver that propagates derivatives of a Dual-typed `dd`
+- **:picard**: TEQUILA's Picard iteration on the Ψ finite-element/Fourier representation
 
 Grid options:
 - **Profile grids**: :poloidal (√ψ_norm) or :toroidal (ρ_tor_norm) flux coordinate systems
@@ -79,15 +80,19 @@ end
 function ActorTEQUILA(dd::IMAS.DD{D}, par::FUSEparameters__ActorTEQUILA{P}, act::ParametersAllActors{P}; kw...) where {D<:Real,P<:Real}
     logging_actor_init(ActorTEQUILA)
     par = OverrideParameters(par; kw...)
-    return ActorTEQUILA(dd, par, act, nothing, D(0.0), D[], D[])
+    if D <: ForwardDiff.Dual && par.solver !== :veq
+        throw(ArgumentError("ActorTEQUILA with a Dual-typed dd requires ActorTEQUILA.solver = :veq (the Picard solver does not propagate derivatives)"))
+    end
+    return ActorTEQUILA(dd, par, act, nothing, nothing, NaN, D[], D[])
 end
 
 """
     assert_tequila_shot_valid(shot::TEQUILA.Shot)
 
 Fail fast on an invalid TEQUILA solution: an unconverged solve can return
-without throwing (e.g. the VEQ inner Newton warns and proceeds when its
-residual stalls, as long as the surfaces remain nested) yet carry an invalid ψ.
+without throwing (e.g. with TEQUILA versions whose VEQ inner Newton only warns
+when its residual stalls, as long as the surfaces remain nested) yet carry an
+invalid ψ.
 Such an equilibrium only blows up much later — flux-surface tracing of the bad
 ψ map yields degenerate surfaces that fail in unrelated downstream physics
 (e.g. Sauter bootstrap) — so validate here, where the failure can still be
@@ -104,6 +109,8 @@ KDEMO CI failure — so the check samples the interpolated ψ map itself, the
 same field tracing sees.
 """
 function assert_tequila_shot_valid(shot::TEQUILA.Shot)
+    # the checks only look at values (dual point evaluations are much more expensive)
+    eltype(shot.surfaces) <: ForwardDiff.Dual && return assert_tequila_shot_valid(TEQUILA.value_shot(shot))
     ψnodal = @views shot.C[2:2:end, 1] # nodal ψ on the shot radial grid (as read by _finalize)
     all(isfinite, ψnodal) || error("TEQUILA solve returned non-finite ψ")
     ψa, ψb = ψnodal[1], ψnodal[end]
@@ -159,6 +166,22 @@ function assert_tequila_shot_valid(shot::TEQUILA.Shot)
 end
 
 """
+    _tequila_fe(rho, y)
+
+TEQUILA finite-element profile of `y` sampled at `rho`. With duals the element
+grid is the value of `rho` and the motion of the sample points is folded into
+the partials of the samples, y(ρᵥ) = y − y′·(ρ − ρᵥ) to first order, so the
+profile seen by TEQUILA is the same function of ρ.
+"""
+_tequila_fe(rho::AbstractVector{<:Real}, y::AbstractVector{<:Real}) = TEQUILA.FE(rho, y)
+function _tequila_fe(rho::AbstractVector{<:ForwardDiff.Dual}, y::AbstractVector{<:Real})
+    ρv = dual_values(rho)
+    fe = TEQUILA.FE(ρv, y)
+    dy = [TEQUILA.D(fe, x) for x in ρv]
+    return TEQUILA.FE(ρv, y .- dy .* (rho .- ρv))
+end
+
+"""
     _step(actor::ActorTEQUILA)
 
 Runs TEQUILA on the r_z boundary, equilibrium pressure and equilibrium j_tor
@@ -170,25 +193,26 @@ function _step(actor::ActorTEQUILA)
     eqt = dd.equilibrium.time_slice[]
     eqt1d = eqt.profiles_1d
 
-    # BCL 5/30/23: ψbound should be set time dependently, related to the flux swing of the OH coils
-    #              For now setting to zero as initial eqt1d.psi profile from prepare() can be nonsense
-    actor.ψbound = D(0.0)
+    # The flux of the boundary starts at zero (the initial eqt1d.psi profile from prepare() can be nonsense) and is
+    # advanced in time by ActorEquilibrium with the loop voltage (advance_ψbound!), which relates it to the flux
+    # swing of the OH coils
+    if actor.ψbound === nothing
+        actor.ψbound = D(0.0)
+        actor.ψbound_time = dd.global_time
+    end
 
     Ip_target = eqt.global_quantities.ip
     if par.fixed_grid === :poloidal
-        rho = sqrt.(eqt1d.psi_norm)
+        rho = IMAS.sqrt0.(eqt1d.psi_norm)
         rho[1] = D(0.0)
-        P = (TEQUILA.FE(rho, eqt1d.pressure), :poloidal)
-        # don't allow current to change sign
-        Jt = (TEQUILA.FE(rho, D[sign(j) == sign(Ip_target) ? j : D(0.0) for j in eqt1d.j_tor]), :poloidal)
-        Pbnd = eqt1d.pressure[end]
     elseif par.fixed_grid === :toroidal
         rho = eqt1d.rho_tor_norm
-        P = (TEQUILA.FE(rho, eqt1d.pressure), :toroidal)
-        # don't allow current to change sign
-        Jt = (TEQUILA.FE(rho, D[sign(j) == sign(Ip_target) ? j : D(0.0) for j in eqt1d.j_tor]), :toroidal)
-        Pbnd = eqt1d.pressure[end]
     end
+    # don't allow current to change sign
+    jt = D[sign(j) == sign(Ip_target) ? j : D(0.0) for j in eqt1d.j_tor]
+    P = (_tequila_fe(rho, eqt1d.pressure), par.fixed_grid)
+    Jt = (_tequila_fe(rho, jt), par.fixed_grid)
+    Pbnd = eqt1d.pressure[end]
 
     Fbnd = eqt.global_quantities.vacuum_toroidal_field.b0 * eqt.global_quantities.vacuum_toroidal_field.r0
 
@@ -205,8 +229,12 @@ function _step(actor::ActorTEQUILA)
 
     # TEQUILA shot
     function fresh_boundary_shot()
-        pr = eqt.boundary.outline.r
-        pz = eqt.boundary.outline.z
+        # the MXH fit is a Float64 least-squares fit: the boundary shape carries no derivatives
+        if D <: ForwardDiff.Dual && any(x -> !iszero(ForwardDiff.partials(x)), [eqt.boundary.outline.r; eqt.boundary.outline.z])
+            @warn "ActorTEQUILA: the plasma boundary carries derivatives, which TEQUILA drops (fixed boundary shape)" maxlog = 1
+        end
+        pr = dual_values(eqt.boundary.outline.r)
+        pz = dual_values(eqt.boundary.outline.z)
         ab = sqrt((maximum(pr) - minimum(pr))^2 + (maximum(pz) - minimum(pz))^2) / 2.0
         pr, pz = limit_curvature(pr, pz, ab / 20.0)
         pr, pz = IMAS.resample_2d_path(pr, pz; n_points=2 * length(pr), method=:linear)
@@ -238,21 +266,42 @@ function _step(actor::ActorTEQUILA)
             # stalls at |r| ~ 1e-2 and the solution is invalid)
             psin_count = 13
             Nr = max(24, 2 * psin_count)
-            veq_error = nothing
-            try
-                actor.shot = TEQUILA.veq_solve!(actor.shot;
+            veq_solve_valid = shot -> begin
+                shot = TEQUILA.veq_solve!(shot;
                     h_count=5, v_count=5, kappa_count=8, c0_count=5, psin_count,
                     c_counts=harmonic_counts, s_counts=harmonic_counts,
                     Nr, Nt=32, outer_tol=par.tolerance, par.debug)
-                assert_tequila_shot_valid(actor.shot)
+                assert_tequila_shot_valid(shot)
+                shot
+            end
+            warm_start = !concentric_first # the shot reuses the previous solution
+            veq_error = nothing
+            try
+                actor.shot = veq_solve_valid(actor.shot)
             catch e
                 isa(e, InterruptException) && rethrow(e)
+                # from a fresh shot the next fallback is Picard, which cannot carry derivatives
+                warm_start || rethrow_if_dual(D, e)
                 veq_error = e
             end
-            if veq_error !== nothing
+            if veq_error !== nothing && warm_start
                 # The VEQ Newton occasionally stalls on marginal inputs (a warm-started
-                # shot whose profiles moved a lot between iterations); fall back to the
-                # Picard solver from a fresh boundary shot rather than failing the run.
+                # shot whose profiles moved a lot between iterations), while the same
+                # solve from a fresh boundary shot converges. Retry VEQ cold first: unlike
+                # the Picard fallback it also carries derivatives of a Dual-typed dd.
+                @warn "ActorTEQUILA :veq solve from the previous shot failed; retrying :veq from a fresh boundary shot" veq_error
+                try
+                    actor.shot = veq_solve_valid(fresh_boundary_shot())
+                    veq_error = nothing
+                catch e
+                    isa(e, InterruptException) && rethrow(e)
+                    # the Picard fallback cannot carry derivatives
+                    rethrow_if_dual(D, e)
+                    veq_error = e
+                end
+            end
+            if veq_error !== nothing
+                # fall back to the Picard solver from a fresh boundary shot rather than failing the run
                 @warn "ActorTEQUILA :veq solve failed; retrying with the :picard solver from a fresh boundary shot" veq_error
                 actor.shot = fresh_boundary_shot()
                 actor.shot = TEQUILA.solve(actor.shot, par.number_of_iterations; tol=par.tolerance, par.debug, par.relax, concentric_first=true)
@@ -263,10 +312,12 @@ function _step(actor::ActorTEQUILA)
             assert_tequila_shot_valid(actor.shot)
         end
     catch e
-        plot(eqt.boundary.outline.r, eqt.boundary.outline.z; marker=:circle, aspect_ratio=:equal)
-        display(plot!(IMAS.MXH(actor.shot.surfaces[:, end])))
-        display(plot(rho, eqt1d.pressure; marker=:circle, xlabel="ρ", title="Pressure [Pa]"))
-        display(plot(rho, eqt1d.j_tor; marker=:circle, xlabel="ρ", title="Jtor [A]"))
+        if !(D <: ForwardDiff.Dual) # diagnostics plots are not meant for dual numbers
+            plot(eqt.boundary.outline.r, eqt.boundary.outline.z; marker=:circle, aspect_ratio=:equal)
+            display(plot!(IMAS.MXH(actor.shot.surfaces[:, end])))
+            display(plot(rho, eqt1d.pressure; marker=:circle, xlabel="ρ", title="Pressure [Pa]"))
+            display(plot(rho, eqt1d.j_tor; marker=:circle, xlabel="ρ", title="Jtor [A]"))
+        end
         rethrow(e)
     end
 
@@ -361,7 +412,7 @@ function _finalize(actor::ActorTEQUILA{D,P}) where {D<:Real,P<:Real}
         iso_cps = VacuumFields.boundary_iso_control_points(shot, 0.999; weight=act.ActorPFactive.boundary_weight)
 
         # Flux control points
-        mag = VacuumFields.FluxControlPoint{D}(eqt.global_quantities.magnetic_axis.r, eqt.global_quantities.magnetic_axis.z, psia, 1.0)
+        mag = VacuumFields.FluxControlPoint{D}(eqt.global_quantities.magnetic_axis.r, eqt.global_quantities.magnetic_axis.z, psia - psib + ψbound, 1.0)
         flux_cps = VacuumFields.FluxControlPoint{D}[mag]
         strike_weight = act.ActorPFactive.strike_points_weight / length(eqt.boundary.strike_point)
         strike_cps = [VacuumFields.FluxControlPoint{D}(strike_point.r, strike_point.z, ψbound, strike_weight) for strike_point in eqt.boundary.strike_point]
@@ -374,14 +425,30 @@ function _finalize(actor::ActorTEQUILA{D,P}) where {D<:Real,P<:Real}
 
         # Coils locations
         coils = VacuumFields.MultiCoils(dd.pf_active; active_only=true)
+        # ohmic coils that are not fitted keep the current ActorEquilibrium advanced with the boundary flux
+        fixed_coils = eltype(coils)[]
+        if act.ActorEquilibrium.ψbound_ohmic
+            fixed_coils = [VacuumFields.MultiCoil(coil) for coil in dd.pf_active.coil if IMAS.is_ohmic_coil(coil) && !VacuumFields.is_active(coil)]
+        end
 
         # from fixed boundary to free boundary via VacuumFields
-        psi_free_rz = VacuumFields.fixed2free(shot, coils, Rgrid, Zgrid; iso_cps, flux_cps, saddle_cps, ψbound, λ_regularize=-1.0)
+        # NOTE: VacuumFields' own `ψbound` is a constant added to the map that no current produces (it cancels in
+        #       the coil fit when the flux targets carry it too). Here the coils supply the flux of the boundary:
+        #       the targets are at ψbound and the map is the flux of the plasma and coil currents alone.
+        psi_free_rz = VacuumFields.fixed2free(shot, coils, Rgrid, Zgrid; iso_cps, flux_cps, saddle_cps, ψbound=0.0, fixed_coils, λ_regularize=-1.0)
+        if !isempty(fixed_coils)
+            # fixed2free takes the fixed coils into account in the fit but leaves their flux out of the map
+            for (i, r) in enumerate(Rgrid), (j, z) in enumerate(Zgrid)
+                psi_free_rz[j, i] += sum(VacuumFields.ψ(coil, r, z) for coil in fixed_coils)
+            end
+        end
         eq2d.psi .= psi_free_rz'
 
         VacuumFields.update_currents!(dd.pf_active.coil, coils; active_only=true)
 
-        pf_current_limits(dd.pf_active, dd.build)
+        # coil current limits are engineering data with no dependence on the differentiated inputs;
+        # the material models are Float64-only, so a Dual dd skips them (as the FRESCO path does)
+        D <: ForwardDiff.Dual || pf_current_limits(dd.pf_active, dd.build)
     else
         # to work with a closed boundary equilibrium for now we need
         # ψ outside of the CLFS to grow out until it touches the computation domain

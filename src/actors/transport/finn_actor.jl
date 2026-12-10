@@ -15,6 +15,11 @@ import GACODE
         "-",
         "Rotation evolution: `:flux_match` (set rotation from predicted VEXB_SHEAR), `:fixed` (leave existing rotation profile alone), `:replay` (core from `replay_dd`, edge from current sim — mirrors `ActorFluxMatcher.evolve_rotation = :replay`)";
         default=:fixed)
+    relax::Entry{Float64} = Entry{Float64}(
+        "-",
+        "Relaxation of the predicted gradients towards the gradients of the current profiles (1.0: the predicted gradients as they are)";
+        default=0.7,
+        check=x -> @assert 0.0 < x <= 1.0 "must be: 0.0 < relax <= 1.0")
     z_max::Entry{Union{T,NamedTuple}} = Entry{Union{T,NamedTuple}}(
         "m⁻¹",
         """
@@ -40,6 +45,7 @@ end
 mutable struct ActorFINN{D,P} <: CompoundAbstractActor{D,P}
     dd::IMAS.DD{D}
     par::OverrideParameters{P,FUSEparameters__ActorFINN{P}}
+    act::ParametersAllActors{P}
     finn_results::NamedTuple
     actor_replay::ActorReplay{D,P}
 end
@@ -66,6 +72,13 @@ Predicted channels (updated from FINN):
 Unpredicted channels (retain experimental/initialized values):
 - Individual ion densities (Deuterium, Tritium, impurities)
 - Any profiles outside the `rho_transport` grid (edge/pedestal region)
+
+Relaxation (`relax`): each call replaces the core profiles by the ones of the predicted gradients. The inputs of the
+network depend on those profiles (the fluxes are in gyro-Bohm units), so calling the actor repeatedly, as a
+time-dependent simulation does at every step, iterates a map that can alternate between a hot and a cold profile with
+growing amplitude. With `relax < 1` the gradients used are `relax * predicted + (1 - relax) * current`, which damps
+that alternation at the price of a lag of about `(1 - relax) / relax` calls. The default is 0.7; `relax = 1.0`
+takes the predicted gradients as they are.
 """
 function ActorFINN(dd::IMAS.DD, act::ParametersAllActors; kw...)
     actor = ActorFINN(dd, act.ActorFINN, act; kw...)
@@ -77,12 +90,12 @@ end
 function ActorFINN(dd::IMAS.DD{D}, par::FUSEparameters__ActorFINN{P}, act::ParametersAllActors{P}; kw...) where {D<:Real,P<:Real}
     logging_actor_init(ActorFINN)
     par = OverrideParameters(par; kw...)
-    empty_results = (RLTS_1=Float64[], RLTS_2=Float64[], RLNS_1=Float64[], VEXB_SHEAR=Float64[], rho=Float64[])
+    empty_results = (RLTS_1=D[], RLTS_2=D[], RLNS_1=D[], VEXB_SHEAR=D[], rho=Float64[])
     # Build a placeholder ActorReplay so the parent struct can be constructed,
     # then reassign with the parent-actor reference so dispatch reaches
     # `_step(::ActorReplay, ::ActorFINN, ::IMAS.DD)` (mirrors ActorFluxMatcher).
     actor_replay = ActorReplay(dd, act.ActorReplay, ActorNoOperation(dd, act.ActorNoOperation))
-    actor = ActorFINN(dd, par, empty_results, actor_replay)
+    actor = ActorFINN(dd, par, act, empty_results, actor_replay)
     actor.actor_replay = ActorReplay(dd, act.ActorReplay, actor)
     return actor
 end
@@ -162,13 +175,22 @@ function _finalize(actor::ActorFINN)
     if hasproperty(input_tglfs, :tglfs)
         input_tglfs = input_tglfs.tglfs
     end
-    drmindx = [Float64(input_tglfs[i].DRMINDX_LOC) for i in eachindex(rho_transport)]
+    drmindx = [input_tglfs[i].DRMINDX_LOC for i in eachindex(rho_transport)]
 
     # Convert TGLF gradients to z-profiles (inverse scale lengths in rho-space)
     # RLTS_1 = -(a/Te)*dTe/dr  and  z = (1/Te)*dTe/drho = -RLTS * DRMINDX_LOC
     z_Te = -res.RLTS_1 .* drmindx
     z_Ti = -res.RLTS_2 .* drmindx
     z_ne = -res.RLNS_1 .* drmindx
+
+    # Relax towards the gradients of the current profiles (same definition of z as in ActorFluxMatcher)
+    cp_gridpoints = [IMAS.argmin_abs(rho, rho_x) for rho_x in rho_transport]
+    if par.relax < 1.0
+        z_now(profile) = IMAS.calc_z(rho, profile, :backward)[cp_gridpoints]
+        z_Te = par.relax .* z_Te .+ (1.0 - par.relax) .* z_now(cp1d.electrons.temperature)
+        z_Ti = par.relax .* z_Ti .+ (1.0 - par.relax) .* z_now(cp1d.t_i_average)
+        z_ne = par.relax .* z_ne .+ (1.0 - par.relax) .* z_now(cp1d.electrons.density_thermal)
+    end
 
     # Apply z_max clamping
     if par.z_max isa Real
@@ -218,11 +240,10 @@ function _finalize(actor::ActorFINN)
         rmin_full = GACODE.r_min_core_profiles(eqt1d, rho)
         a_cm = rmin_full[end]
 
-        cp_gridpoints = [IMAS.argmin_abs(rho, rho_x) for rho_x in rho_transport]
         Te_transport = cp1d.electrons.temperature[cp_gridpoints]
         c_s = GACODE.c_s.(Te_transport)
-        q_loc = [Float64(input_tglfs[i].Q_LOC) for i in eachindex(rho_transport)]
-        rmin_loc = [Float64(input_tglfs[i].RMIN_LOC) for i in eachindex(rho_transport)]
+        q_loc = [input_tglfs[i].Q_LOC for i in eachindex(rho_transport)]
+        rmin_loc = [input_tglfs[i].RMIN_LOC for i in eachindex(rho_transport)]
 
         dw_drho = @. res.VEXB_SHEAR * q_loc / (a_cm * rmin_loc) * c_s * drmindx
 
@@ -233,12 +254,16 @@ function _finalize(actor::ActorFINN)
         bc_index = IMAS.argmin_abs(rho, rho_transport[end])
         bc_rotation = cp1d.rotation_frequency_tor_sonic[bc_index]
         dw_drho = -sign(bc_rotation) .* abs.(dw_drho)
+        if par.relax < 1.0
+            dw_drho_now = IMAS.gradient(rho, cp1d.rotation_frequency_tor_sonic; method=:backward)[cp_gridpoints]
+            dw_drho = par.relax .* dw_drho .+ (1.0 - par.relax) .* dw_drho_now
+        end
 
         cp1d.rotation_frequency_tor_sonic = IMAS.profile_from_rotation_shear_transport(
             cp1d.rotation_frequency_tor_sonic, rho, rho_transport, dw_drho)
     end
 
-    IMAS.intrinsic_sources!(dd)
+    IMAS.intrinsic_sources!(dd; actor.act.ActorSources.fast_density_knee)
 
     return actor
 end

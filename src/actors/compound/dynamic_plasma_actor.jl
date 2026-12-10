@@ -13,10 +13,16 @@
     evolve_sawteeth::Entry{Bool} = Entry{Bool}("-", "Evolve current and sources with sawteeth"; default=true)
     ip_controller::Entry{Bool} = Entry{Bool}("-", "Use controller to change v_loop to match desired Ip"; default=false)
     time_derivatives_sources::Entry{Bool} = Entry{Bool}("-", "Include time-derivative sources"; default=true)
+    replay_before_sources::Entry{Bool} =
+        Entry{Bool}("-", "In phase 2, run pedestal and transport (e.g. the replay of measured profiles) before the sources, so the bootstrap current at t is computed from the profiles at t"; default=false)
+    current_after_sources::Entry{Bool} =
+        Entry{Bool}("-", "Evolve the current in phase 2 over the full step, after the sources (requires replay_before_sources and the QED current model), so j_total at t is driven by the profiles at t"; default=false)
     max_consecutive_substep_failures::Entry{Int} =
         Entry{Int}("-",
             "Abort after this many consecutive failures of the same substep. 1 = fail fast on the first failure (the pre-guard behaviour); 0 = never abort, survive any number. " *
-            "Missing resolves to 10 when ActorZMQ is enabled and 1 otherwise: a coupled run has to ride out a non-reproducible partner, a standalone study should still fail loudly.";
+            "Missing resolves to 10 when ActorZMQ is enabled, 2 when dropping bad time slices (`bad_time_slices`: a single failed step is survived, two in a row end the run) and 1 otherwise: " *
+            "the failures are counted per substep, so different substeps failing in turn do not add up. " *
+            "a coupled run has to ride out a non-reproducible partner, a standalone study should still fail loudly.";
             default=missing)
     #== display and debugging parameters ==#
     verbose::Entry{Bool} = act_common_parameters(; verbose=false)
@@ -36,6 +42,7 @@ mutable struct ActorDynamicPlasma{D,P} <: CompoundAbstractActor{D,P}
     actor_zmq::ActorZMQ{D,P}
     substep_failures::Dict{Symbol,Int}       # total guarded-substep failures, by substep
     substep_consecutive::Dict{Symbol,Int}    # current consecutive-failure streak, by substep
+    bad_time_slices::Union{Nothing,BadTimeSlices}  # where survived and fatal substep failures are recorded
 end
 
 """
@@ -60,6 +67,11 @@ Evolution workflow (each time step):
  1. **Phase 1**: Current evolution and heating sources (δt steps)
  2. **Phase 2**: Pedestal and transport evolution (δt steps)
  3. **Both phases**: Sawteeth, equilibrium, and PF control (δt/2 sub-steps)
+
+Sources are computed before pedestal and transport, so in phase 2 the bootstrap current is computed from the
+previous step's profiles. With `replay_before_sources` pedestal and transport run first, so (e.g. when replaying
+measured profiles) the bootstrap at t uses the profiles at t. With `current_after_sources` the current evolution
+moves from phase 1 to the end of phase 2, over the full step, so j_total and q at t are driven by the same profiles.
 
 Key features:
 
@@ -92,7 +104,8 @@ function ActorDynamicPlasma(dd::IMAS.DD, act::ParametersAllActors; kw...)
     return actor
 end
 
-function ActorDynamicPlasma(dd::IMAS.DD, par::FUSEparameters__ActorDynamicPlasma, act::ParametersAllActors; kw...)
+function ActorDynamicPlasma(dd::IMAS.DD, par::FUSEparameters__ActorDynamicPlasma, act::ParametersAllActors;
+    bad_time_slices::Union{Nothing,BadTimeSlices}=nothing, kw...)
     logging_actor_init(ActorDynamicPlasma)
     par = OverrideParameters(par; kw...)
 
@@ -167,8 +180,13 @@ function ActorDynamicPlasma(dd::IMAS.DD, par::FUSEparameters__ActorDynamicPlasma
 
     actor_zmq = ActorZMQ(dd, act)
 
+    if par.current_after_sources
+        @assert par.replay_before_sources "ActorDynamicPlasma: current_after_sources requires replay_before_sources"
+        @assert par.evolve_current && actor_jt.jt_actor isa ActorQED "ActorDynamicPlasma: current_after_sources requires evolve_current with ActorCurrent.model = :QED"
+    end
+
     return ActorDynamicPlasma(dd, par, act, actor_tr, actor_ped, actor_src, actor_jt, actor_eq, actor_pf, actor_saw, actor_zmq,
-        Dict{Symbol,Int}(), Dict{Symbol,Int}())
+        Dict{Symbol,Int}(), Dict{Symbol,Int}(), bad_time_slices)
 end
 
 function _step(actor::ActorDynamicPlasma)
@@ -238,6 +256,8 @@ Execute a single half-step iteration of the dynamic plasma evolution.
 - Phase 1 (odd kk): evolves j_ohmic
 - Phase 2 (even kk): runs pedestal, transport, time derivative sources
 - Both phases: runs sawteeth, equilibrium, PF active, and sources
+- `replay_before_sources`: phase 2 runs pedestal and transport before the sources; `current_after_sources`: j_ohmic
+  evolves in phase 2 over δt, after the sources, instead of in phase 1
 
 # Example
 ```julia
@@ -274,14 +294,16 @@ How many consecutive failures of one substep to tolerate before aborting.
 
 Left unset, this resolves differently depending on who is driving: a coupled run
 is talking to a partner that is not reproducible run-to-run, so it has to ride
-out transients (10); a standalone study has no such excuse and should fail on the
-first failure the way it did before the guards existed (1). Set the parameter
-explicitly to override, 0 to never abort.
+out transients (10); a study dropping bad time slices survives a single failed
+step and ends the run at two in a row (2); a standalone study otherwise has no
+such excuse and should fail on the first failure the way it did before the
+guards existed (1). Set the parameter explicitly to override, 0 to never abort.
 """
 function effective_substep_failure_limit(actor::ActorDynamicPlasma)
     par = actor.par
     ismissing(par, :max_consecutive_substep_failures) || return par.max_consecutive_substep_failures
-    return actor.actor_zmq.par.enabled ? 10 : 1
+    actor.actor_zmq.par.enabled && return 10
+    return actor.bad_time_slices === nothing ? 1 : 2
 end
 
 "Is this substep enabled? A disabled substep is a no-op and needs no guard or snapshot."
@@ -315,6 +337,8 @@ function guarded_substep(actor::ActorDynamicPlasma, v::Val, δt::Float64; progr=
         actor.substep_consecutive[name] = 0
     catch e
         isa(e, InterruptException) && rethrow(e)
+        # dropping bad time slices excuses a step the data made fail, not an error of the code
+        (actor.bad_time_slices === nothing || slice_failure(e)) || rethrow(e)
         actor.substep_failures[name] = get(actor.substep_failures, name, 0) + 1
         streak = get(actor.substep_consecutive, name, 0) + 1
         actor.substep_consecutive[name] = streak
@@ -325,8 +349,10 @@ function guarded_substep(actor::ActorDynamicPlasma, v::Val, δt::Float64; progr=
             else
                 @error "ActorDynamicPlasma: substep $(name) failed $(streak) times in a row at t=$(dd.global_time) s — aborting rather than continuing on a trajectory that is no longer solving the equations"
             end
+            actor.bad_time_slices === nothing || record!(actor.bad_time_slices, dd.global_time, "run: $name", e, "run ended here")
             rethrow(e)
         end
+        actor.bad_time_slices === nothing || record!(actor.bad_time_slices, dd.global_time, "run: $name", e, "substep skipped, profiles restored")
         @warn "ActorDynamicPlasma: substep $(name) failed ($(sprint(showerror, e))) — restoring profiles/equilibrium and continuing [$(streak) in a row, $(actor.substep_failures[name]) total]" maxlog = 20
         empty!(dd.core_profiles.profiles_1d[])
         IMAS.fill!(dd.core_profiles.profiles_1d[], cp1d_bkp)
@@ -388,16 +414,31 @@ function dynamic_step!(actor::ActorDynamicPlasma, kk::Int, t0::Float64; progr=no
         receive!(actor.actor_zmq)
     end
 
-    guarded_substep(actor, Val(:run_sources), δt / 2; progr)
-
-    # apply sawteeth to sources after sources have been recomputed
-    guarded_substep(actor, Val(:run_sawteeth), δt / 2; progr)
-
-    if phase == 1
-        guarded_substep(actor, Val(:evolve_j_ohmic), kk == 1 ? δt / 2 : δt; progr)
+    if phase == 2 && par.replay_before_sources
+        guarded_substep(actor, Val(:run_pedestal), δt; progr)
+        guarded_substep(actor, Val(:run_transport), δt; progr)
+        qed = par.current_after_sources ? actor.actor_jt.jt_actor : nothing
+        try
+            # the current diffuses over [t-δt, t] from the state before the sources at t
+            qed === nothing || (qed.QO_init = qed_initial_state(qed))
+            guarded_substep(actor, Val(:run_sources), δt / 2; progr)
+            guarded_substep(actor, Val(:run_sawteeth), δt / 2; progr)
+            qed === nothing || guarded_substep(actor, Val(:evolve_j_ohmic), δt; progr)
+        finally
+            qed === nothing || (qed.QO_init = nothing)
+        end
     else
-        guarded_substep(actor, Val(:run_pedestal), kk == 1 ? δt / 2 : δt; progr)
-        guarded_substep(actor, Val(:run_transport), kk == 1 ? δt / 2 : δt; progr)
+        guarded_substep(actor, Val(:run_sources), δt / 2; progr)
+
+        # apply sawteeth to sources after sources have been recomputed
+        guarded_substep(actor, Val(:run_sawteeth), δt / 2; progr)
+
+        if phase == 1
+            par.current_after_sources || guarded_substep(actor, Val(:evolve_j_ohmic), kk == 1 ? δt / 2 : δt; progr)
+        else
+            guarded_substep(actor, Val(:run_pedestal), kk == 1 ? δt / 2 : δt; progr)
+            guarded_substep(actor, Val(:run_transport), kk == 1 ? δt / 2 : δt; progr)
+        end
     end
 
     # sync core_profiles/core_sources/core_transport grids to the equilibrium used in core_profiles,
@@ -806,7 +847,13 @@ function plot_plasma_overview(dd::IMAS.DD, time0::Float64=dd.global_time;
                 end
             end
         end
-        plot!(; title="Toroidal Rotation [Krad/s]", xlabel="", ylabel="", label="")
+        if rotation_quantity == :sonic
+            # rotation_frequency_tor_sonic is the ExB frequency ω_E = -dΦ/dψ, not a species toroidal rotation
+            rotation_title = "ExB Rotation ω_E [Krad/s]"
+        else
+            rotation_title = "$(isempty(cp1d.ion) ? "Ion" : cp1d.ion[1].label) Toroidal Rotation [Krad/s]"
+        end
+        plot!(; title=rotation_title, xlabel="", ylabel="", label="")
 
         # ========
 

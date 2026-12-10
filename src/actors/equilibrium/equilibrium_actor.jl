@@ -7,6 +7,10 @@
     symmetrize::Entry{Bool} = Entry{Bool}("-", "Force equilibrium up-down symmetry with respect to magnetic axis"; default=false)
     vacuum_ip_threshold::Entry{Float64} = Entry{Float64}("A", "Below this |Ip| (taken via `ip_from`, which cannot be :equilibrium) only the coils vacuum field is computed with ActorFRESCO(vacuum_only=true), e.g. before breakdown"; default=0.0)
     #== data flow parameters ==#
+    ψbound_from::Switch{Symbol} = Switch{Symbol}([:none, :vloop_edge, :vloop_area], "-",
+        "How the flux of the plasma boundary changes in time: `:none` holds it, `:vloop_edge` and `:vloop_area` advance it by the loop voltage (at the plasma edge, or area-averaged) times the time since the solver's last call";
+        default=:none)
+    ψbound_ohmic::Entry{Bool} = Entry{Bool}("-", "Advance the current of the ohmic coils that the equilibrium solver does not fit (function `:flux` without `:shaping`) together with the flux of the plasma boundary, so that they supply it"; default=false)
     j_p_from::Switch{Symbol} = Switch{Symbol}([:equilibrium, :core_profiles], "-", "Take j_tor and pressure profiles from this IDS"; default=:core_profiles)
     psin_cut::Entry{T} = Entry{T}(
         "-",
@@ -122,6 +126,9 @@ function _step(actor::ActorEquilibrium)
         if !isempty(dd.equilibrium.time_slice)
             getfield(dd, :_aux)[:_eq_slice_backup] = deepcopy(dd.equilibrium.time_slice[])
         end
+        # flux of the plasma boundary at this time (before prepare() clears the slice the loop voltage is taken on)
+        advance_ψbound!(actor.eq_actor, dd, par.ψbound_from; par.ψbound_ohmic)
+
         # initialize eqt for equilibrium actors
         prepare(actor)
     end
@@ -187,6 +194,7 @@ function _finalize(actor::ActorEquilibrium)
                 display(contour!(eqt2d.grid.dim1, eqt2d.grid.dim2, eqt2d.psi'; levels=[0], lw=3, color=:black, colorbar_entry=false))
             end
             isa(e, InterruptException) && rethrow(e)
+            rethrow_if_dual(eltype(dd), e)
             # a converged solve can still write a psi map whose contour walk
             # runs off the grid (observed: BoundsError [66,65]/[0,65] in
             # contour_from_midplane! on GSLite-coupled shots); with the
@@ -283,7 +291,7 @@ function prepare(actor::ActorEquilibrium)
         @assert !ismissing(eqt1d, :psi) "ActorEquilibrium: j_p_from=:equilibrium but the last equilibrium time slice has no profiles (vacuum-only slice?)"
         psi0 = eqt1d.psi
         rho_tor_norm0 = eqt1d.rho_tor_norm
-        rho_pol_norm_sqrt0 = sqrt.(eqt1d.psi_norm)
+        rho_pol_norm_sqrt0 = IMAS.sqrt0.(eqt1d.psi_norm)
         j_tor0 = eqt1d.j_tor
         pressure0 = eqt1d.pressure
         if !issorted(rho_pol_norm_sqrt0)
@@ -376,8 +384,8 @@ function prepare(actor::ActorEquilibrium)
     eqt1d = dd.equilibrium.time_slice[].profiles_1d
     eqt1d.psi = psi0
     eqt1d.rho_tor_norm = rho_tor_norm0
-    eqt1d.j_tor = j_itp.(sqrt.(eqt1d.psi_norm))
-    eqt1d.pressure = p_itp.(sqrt.(eqt1d.psi_norm))
+    eqt1d.j_tor = j_itp.(IMAS.sqrt0.(eqt1d.psi_norm))
+    eqt1d.pressure = p_itp.(IMAS.sqrt0.(eqt1d.psi_norm))
 
     # calculate pressure and j_tor using geometry from previous iteration
     # this is for equilibrium codes that cannot solve directly from pressure and current
@@ -448,6 +456,67 @@ function prepare(actor::ActorEquilibrium)
         end
     end
 
+    return dd
+end
+
+"""
+    advance_ψbound!(eq_actor, dd::IMAS.DD, ψbound_from::Symbol)
+
+Advances the flux that the equilibrium solver gives the plasma boundary from the time of the solver's last call to
+`dd.global_time`, with the loop voltage of the plasma: `ψbound += Vloop * δt` (COCOS 11: `Vloop = dψ_boundary/dt`,
+as `IMAS.vloop(dd.equilibrium)`), so that the free-boundary coil currents (the ohmic coils') supply the flux the
+plasma consumes. Nothing changes at the solver's first call (it takes its starting level), when time has not
+advanced (iterations at one time hold the level), or without the profiles the loop voltage is taken on.
+"""
+function advance_ψbound!(eq_actor::Union{ActorFRESCO,ActorTEQUILA}, dd::IMAS.DD, ψbound_from::Symbol; ψbound_ohmic::Bool=false)
+    if eq_actor.ψbound === nothing || ψbound_from == :none
+        return eq_actor
+    end
+    δt = dd.global_time - eq_actor.ψbound_time
+    if !(δt > 0.0 && isfinite(δt)) || isempty(dd.core_profiles.profiles_1d) || isempty(dd.equilibrium.time_slice)
+        return eq_actor
+    end
+    cp1d = dd.core_profiles.profiles_1d[]
+    eqt = dd.equilibrium.time_slice[]
+    if ismissing(eqt.profiles_1d, :f) || ismissing(eqt.profiles_1d, :gm1) || ismissing(cp1d, :j_ohmic)
+        return eq_actor
+    end
+    vloop = IMAS.vloop(cp1d, eqt; method=(ψbound_from == :vloop_edge ? :edge : :area))
+    eq_actor.ψbound += vloop * δt
+    eq_actor.ψbound_time = dd.global_time
+    if ψbound_ohmic
+        advance_ohmic_coils!(dd, vloop * δt)
+    end
+    return eq_actor
+end
+
+function advance_ψbound!(eq_actor, dd::IMAS.DD, ψbound_from::Symbol; kw...)
+    return eq_actor
+end
+
+"""
+    advance_ohmic_coils!(dd::IMAS.DD, Δψ::Real)
+
+Changes the current per turn of the ohmic coils that are not shaping coils (the ones the free-boundary coil fits
+leave alone), all by the same amount, such that their flux averaged over the plasma boundary changes by `Δψ`
+"""
+function advance_ohmic_coils!(dd::IMAS.DD, Δψ::Real)
+    icoils = [coil for coil in dd.pf_active.coil if IMAS.is_ohmic_coil(coil) && !VacuumFields.is_active(coil)]
+    eqt = dd.equilibrium.time_slice[]
+    if isempty(icoils) || ismissing(eqt.boundary.outline, :r)
+        return dd
+    end
+    # flux at the boundary for one ampere per turn in every ohmic coil
+    coils = [VacuumFields.MultiCoil(icoil) for icoil in icoils]
+    for coil in coils
+        VacuumFields.set_current_per_turn!(coil, 1.0)
+    end
+    pr = eqt.boundary.outline.r
+    pz = eqt.boundary.outline.z
+    ψ1 = sum(sum(VacuumFields.ψ(coil, r, z) for coil in coils) for (r, z) in zip(pr, pz)) / length(pr)
+    for icoil in icoils
+        VacuumFields.set_current_per_turn!(icoil, VacuumFields.current_per_turn(icoil) + Δψ / ψ1)
+    end
     return dd
 end
 

@@ -1,5 +1,5 @@
 """
-    LH_analysis(dd::IMAS.DD; scale_LH::Real=0.0, transition_start::Real=0.0, tau_n::Real=0.3, tau_t::Real=tau_n * 0.5, do_plot::Bool=true)
+    LH_analysis(dd::IMAS.DD; scale_LH::Real=0.0, transition_start::Real=0.0, tau_n::Real=0.3, tau_t::Real=tau_n * 0.5, threshold::Float64=0.4, LH_power_model::Symbol=IMAS.default_L_to_H_model, do_plot::Bool=true)
 
 Analyze L-H mode transitions in tokamak plasma data and generate smooth time traces for electron density and effective charge (Zeff).
 
@@ -11,6 +11,7 @@ This function processes experimental data to detect L-mode to H-mode transitions
 - `transition_start::Real=0.0`: Manual transition start time [s]. If 0.0, uses auto-detected time. If <0.0, treats entire discharge as single mode
 - `tau_n::Real=0.3`: Duration [s] of the density transition from L-mode to H-mode
 - `tau_t::Real=tau_n * 0.5`: Duration [s] of the temperature transition from L-mode to H-mode  
+- `LH_power_model::Symbol=IMAS.default_L_to_H_model`: L-H power threshold model of `IMAS.scaling_L_to_H_power` (`:Martin2008` or `:DeLucca2026`), used when `scale_LH>0.0`
 - `do_plot::Bool=true`: Whether to generate diagnostic plots showing the analysis results
 
 # Returns
@@ -44,7 +45,7 @@ The function performs the following analysis steps:
 - Diagnostic plots show density, Zeff, temperature evolution and L-H power threshold analysis
 - The smoothing uses low-pass filtering based on the transition timescales
 """
-function LH_analysis(dd::IMAS.DD; scale_LH::Real=0.0, transition_start::Real=0.0, tau_n::Real=0.3, tau_t::Real=tau_n * 0.5, threshold::Float64=0.4, do_plot::Bool=true)
+function LH_analysis(dd::IMAS.DD; scale_LH::Real=0.0, transition_start::Real=0.0, tau_n::Real=0.3, tau_t::Real=tau_n * 0.5, threshold::Float64=0.4, LH_power_model::Symbol=IMAS.default_L_to_H_model, do_plot::Bool=true)
     rho = dd.core_profiles.profiles_1d[1].grid.rho_tor_norm
     index09 = argmin_abs(rho, 0.9)
     time = dd.core_profiles.time
@@ -67,7 +68,7 @@ function LH_analysis(dd::IMAS.DD; scale_LH::Real=0.0, transition_start::Real=0.0
 
     # powers for L-H threshold
     injected_power = IMAS.total_power(dd.pulse_schedule, time; tau_smooth=time[2] - time[1])
-    scaling_power = [IMAS.scaling_L_to_H_power(dd; time0) for time0 in time]
+    scaling_power = [IMAS.scaling_L_to_H_power(dd; time0, model=LH_power_model) for time0 in time]
 
     # function to take the ratio of pedestal to core stored energy
     ped_to_core(W) = W[2] / W[1]
