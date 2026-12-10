@@ -9,15 +9,15 @@ Contract (matches the "executable + run dir" option of ActorFluxMatcherGACODE):
     (or --output) in the same directory
 
 Typical FUSE usage sets the actor's `executable` to:
-    /opt/local/bin/python /Users/mcclenaghan/.julia/dev/FUSE/scripts/run_portals_gacode.py
+    <python> <path/to/FUSE>/scripts/run_portals_gacode.py
 
 so the script runs with no arguments inside the actor's run directory and uses
 the cwd defaults below. All knobs are overridable via CLI flags.
 
-Environment: this must run with the MacPorts Python 3.11 interpreter that has
-the editable MITIM-fusion install (`/opt/local/bin/python`). PORTALS picks up
-the local TGLF/NEO + GACODE setup from MITIM's templates/config_user.json
-(the `local` machine block + `neo: local`), so no extra env is needed here.
+Environment: `<python>` must be an interpreter where MITIM-fusion is installed
+(`import mitim_modules.portals` works). PORTALS finds TGLF/NEO and GACODE through
+MITIM's own user configuration (templates/config_user.json), so no extra
+environment is needed here.
 """
 
 import argparse
