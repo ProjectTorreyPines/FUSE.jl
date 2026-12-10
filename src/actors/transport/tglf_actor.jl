@@ -21,6 +21,16 @@ import GACODE
     custom_input_files::Entry{Union{Vector{<:InputTGLF},Vector{<:InputTJLF}}} =
         Entry{Union{Vector{<:InputTGLF},Vector{<:InputTJLF}}}("-", "Sets up the input file that will be run with the custom input file as a mask")
     lump_ions::Entry{Bool} = Entry{Bool}("-", "Lumps the fuel species (D,T) as well as the impurities together"; default=true)
+    parallel_flow::Switch{Symbol} = Switch{Symbol}(
+        [:exb, :species],
+        "-",
+        """
+        Flow used for the species parallel velocity and its shear (VPAR, VPAR_SHEAR); VEXB_SHEAR always uses the ExB rotation:
+        * `:exb`: all species flow with the ExB rotation `rotation_frequency_tor_sonic` (TGYRO convention, VPAR_SHEAR/VEXB_SHEAR = ±qR/r)
+        * `:species`: each ion flows with its own `rotation_frequency_tor` (ExB + diamagnetic + poloidal flow).
+          NOTE: the TGLF-NN / GKNN models were trained with `:exb` inputs""";
+        default=:exb
+    )
     save_input_tglfs_to_folder::Entry{String} = Entry{String}("-", "Save the intput.tglf files in designated folder"; default="")
     MXH_modes::Entry{Int} = Entry{Int}("-","number of MXH harmonics",default=1)
 end
@@ -90,7 +100,7 @@ function _step(actor::ActorTGLF{D,P}) where {D<:Real, P<:Real}
     par = actor.par
     dd = actor.dd
 
-    input_tglfs = InputTGLF(dd, par.rho_transport, par.sat_rule, par.electromagnetic, par.lump_ions; MXH_modes=par.MXH_modes)
+    input_tglfs = InputTGLF(dd, par.rho_transport, par.sat_rule, par.electromagnetic, par.lump_ions; MXH_modes=par.MXH_modes, par.parallel_flow)
     for k in eachindex(par.rho_transport)
         input_tglf = input_tglfs[k]
         if par.model ∈ [:TGLF, :TGLFNN, :GKNN]
@@ -103,16 +113,37 @@ function _step(actor::ActorTGLF{D,P}) where {D<:Real, P<:Real}
             if !isassigned(actor.input_tglfs, k) # this is done to keep memory of the widths
                 actor.input_tglfs[k] = InputTJLF{D}(input_tglf)
             else
+                # the update resets FIND_WIDTH and WIDTH_SPECTRUM: when the widths are held fixed, keep them
+                keep_widths = !actor.input_tglfs[k].FIND_WIDTH
+                widths = keep_widths ? copy(actor.input_tglfs[k].WIDTH_SPECTRUM) : nothing
                 TJLF.update_input_tjlf!(actor.input_tglfs[k], input_tglf)
+                if keep_widths
+                    actor.input_tglfs[k].FIND_WIDTH = false
+                    actor.input_tglfs[k].WIDTH_SPECTRUM .= widths
+                end
             end
         end
 
-        # Overwrite TGLF / TJLF parameters with the custom parameters mask
+        # Overwrite TGLF / TJLF parameters with the custom parameters mask.
+        # Input structs are concretely typed (no `missing`), so "the user set this field"
+        # cannot be read off the value: for ints/bools/strings the unset default is a
+        # legal value. InputTGLF records assigned names (TJLF.set_fields), which makes
+        # the mask exact; fall back to "not a sentinel and differs from a fresh default"
+        # only when no tracking is available (InputTJLF, or a struct populated purely
+        # through setfield!), where a field set to its exact default cannot be detected.
         if !ismissing(par, :custom_input_files)
+            custom = par.custom_input_files[k]
+            tracked = custom isa TJLF.InputTGLF ? TJLF.set_fields(custom) : Set{Symbol}()
+            ref = isempty(tracked) ? typeof(custom)() : nothing
             for field_name in fieldnames(typeof(actor.input_tglfs[k]))
-                if !ismissing(getproperty(par.custom_input_files[k], field_name))
-                    setproperty!(actor.input_tglfs[k], field_name, getproperty(par.custom_input_files[k], field_name))
+                startswith(String(field_name), "_") && continue
+                v = getproperty(custom, field_name)
+                apply = if ref === nothing
+                    field_name in tracked
+                else
+                    !TJLF.is_unset(v) && !isequal(v, getfield(ref, field_name))
                 end
+                apply && setproperty!(actor.input_tglfs[k], field_name, v)
             end
         end
         if isdir(par.save_input_tglfs_to_folder)
@@ -228,7 +259,8 @@ function _finalize(actor::ActorTGLF)
     m1d = resize!(model.profiles_1d)
     m1d.grid_flux.rho_tor_norm = par.rho_transport
 
-    GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), actor.flux_solutions, m1d, eqt, cp1d)
+    # TGLF-like momentum flux is along the plasma current
+    GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), actor.flux_solutions, m1d, eqt, cp1d; momentum_convention=:tglf)
 
     return actor
 end

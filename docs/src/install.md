@@ -6,16 +6,25 @@ FUSE requires **Julia 1.11 or newer** (the regression suite runs on 1.11 and the
 
 !!! tip "No-install alternative: the FUSE container"
     If you just want to *run* released FUSE (not develop it), a self-contained
-    image with FUSE, all ProjectTorreyPines packages, and a precompiled
-    sysimage (startup in seconds) is published to
+    image with FUSE and all ProjectTorreyPines packages is published to
     [ghcr.io/projecttorreypines/fuse](https://github.com/orgs/ProjectTorreyPines/packages/container/package/fuse);
-    `latest` is the most recent FUSE release, and version tags (`v1.1.5`, ...)
-    are available for reproducibility.
+    `latest` is the most recent FUSE release, and version tags (`v1.2.0`, ...)
+    are available for reproducibility. The tags are multi-architecture, so the
+    same command pulls the right image on x86\_64 and on Apple Silicon.
 
-    Laptop (Docker; on Apple Silicon add `--platform linux/amd64`):
+    Laptop (Docker or podman) — JupyterLab with the FUSE kernel, served from
+    inside the container (`-e THREADS=8` sets the kernel's Julia threads):
     ```bash
-    docker run -it ghcr.io/projecttorreypines/fuse:latest
+    docker run -it --pull always -p 127.0.0.1:8888:8888 -e JUPYTER_TOKEN=fuse -e THREADS=8 -v "$PWD":/work -w /work ghcr.io/projecttorreypines/fuse:latest lab
     ```
+    then open the link it prints:
+    <http://localhost:8888/lab/tree/FuseExamples?token=fuse>. On first run a
+    copy of [`FuseExamples`](https://github.com/ProjectTorreyPines/FuseExamples)
+    is placed in the mounted current directory and the browser opens there, so
+    edits and new notebooks persist on your machine. (VS Code users can
+    instead paste that URL under **Select Kernel → Existing Jupyter Server**
+    in a notebook to get the **Julia FUSE (container)** kernel.)
+
     omega (JupyterLab, worker nodes).
     JupyterLab itself runs on the host, so `jupyter` must be on `PATH`
     (e.g. via `module load fuse`):
@@ -24,9 +33,15 @@ FUSE requires **Julia 1.11 or newer** (the regression suite runs on 1.11 and the
     ```
     NERSC (Perlmutter):
     ```bash
-    podman-hpc pull ghcr.io/projecttorreypines/fuse:latest && podman-hpc migrate ghcr.io/projecttorreypines/fuse:latest && podman-hpc run --rm -it ghcr.io/projecttorreypines/fuse:latest
+    bash <(curl -fsSL https://raw.githubusercontent.com/ProjectTorreyPines/FUSE.jl/master/deploy/perlmutter-container/install_fuse_container_nersc.sh)
     ```
-    Details: [`deploy/omega-container/README.md`](https://github.com/ProjectTorreyPines/FUSE.jl/blob/master/deploy/omega-container/README.md).
+    then open [jupyter.nersc.gov](https://jupyter.nersc.gov), start a server,
+    and select the **Julia FUSE-`<version>`** kernel — e.g. on one of the
+    `FuseExamples` notebooks the install placed in your `$HOME`.
+
+    Details: [`deploy/omega-container/README.md`](https://github.com/ProjectTorreyPines/FUSE.jl/blob/master/deploy/omega-container/README.md)
+    (omega) and [`deploy/perlmutter-container/README.md`](https://github.com/ProjectTorreyPines/FUSE.jl/blob/master/deploy/perlmutter-container/README.md)
+    (NERSC).
 
 ## One-command install
 
@@ -34,9 +49,9 @@ These scripts install FUSE, Revise, fusebot, the Jupyter stack (`fuse` conda env
 
 They then activate the `fuse` env, run `fusebot install_IJulia` (or `make install_IJulia` / `scripts/install_ijulia.sh` if fusebot fails), and finish by executing the **first three cells** of `FuseExamples/fluxmatcher.ipynb`. A fresh install typically takes **20–40 minutes** (Julia packages + conda + IJulia + the first flux-matcher solve; the notebook cells are often ~6 minutes on one thread).
 
-### Laptop (Linux or macOS), omega, and other non-NERSC HPC
+### Laptop (Linux or macOS) and other non-NERSC HPC
 
-From any directory on a personal machine, omega, or another non-NERSC HPC system. Installs [juliaup](https://github.com/JuliaLang/juliaup) when `julia` is missing and [Miniconda](https://docs.anaconda.com/miniconda/) when `conda` is missing.
+From any directory on a personal machine or a non-NERSC HPC system other than omega (see below). Installs [juliaup](https://github.com/JuliaLang/juliaup) when `julia` is missing and [Miniconda](https://docs.anaconda.com/miniconda/) when `conda` is missing.
 
 ```bash
 curl -fsSL https://install.julialang.org | sh -s -- -y && \
@@ -46,6 +61,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ProjectTorreyPines/FUSE.jl/m
 From a local `FUSE.jl` clone: `bash scripts/install_fuse_laptop.sh`
 
 Skip the notebook solve with `FUSE_SKIP_VERIFY=1 bash scripts/install_fuse_laptop.sh` if you only want packages + kernels.
+
+### GA omega
+
+From `somega` or a worker node (no juliaup step):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ProjectTorreyPines/FUSE.jl/master/scripts/install_fuse_laptop.sh)
+```
+
+From a local `FUSE.jl` clone: `bash scripts/install_fuse_laptop.sh`
+
+The script loads the site `fuse` module, which provides Julia, a per-user depot under `/fusion/projects/codes/julia/depot/$USER`, and JupyterLab, so no conda env is created and nothing large is written to `$HOME`. In later shells run `module load fuse` before `julia`, `fusebot`, or `jupyter lab` (no `conda activate`). The module conflicts with the `python` and `mamba`/`conda` modules. `FUSE_SITE_MODULE=none` skips the module and installs juliaup/Miniconda into `$HOME` instead.
 
 ### NERSC (Perlmutter)
 

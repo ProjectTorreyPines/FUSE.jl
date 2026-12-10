@@ -14,7 +14,7 @@
     zeff_from::Switch{Symbol} = switch_get_from(:zeff_ped)
     mode_transitions::Entry{Dict{Float64,Symbol}} = Entry{Dict{Float64,Symbol}}(
         "s",
-        "Times at which the plasma transitions to a given mode [:L_mode, :H_mode]. If missing, the L-H transition will be based on `IMAS.satisfies_h_mode_conditions(dd)`."
+        "Times at which the plasma transitions to a given mode [:L_mode, :H_mode]. If missing, the L-H transition will be based on `IMAS.satisfies_h_mode_conditions(dd)` with the `LH_power_model` power threshold."
     )
     #== actor parameters==#
     density_match::Switch{Symbol} = Switch{Symbol}([:ne_line, :ne_ped], "-", "Matching density based on ne_ped or line averaged density"; default=:ne_ped)
@@ -29,8 +29,31 @@
     tau_n::Entry{T} = Entry{T}("s", "Edge density LH transition tanh evolution time (95% of full transition)")
     density_ratio_L_over_H::Entry{T} = Entry{T}("-", "n_Lmode / n_Hmode")
     zeff_ratio_L_over_H::Entry{T} = Entry{T}("-", "zeff_Lmode / zeff_Hmode")
-    #== nn_predictor FPE source ==#
+    LH_power_model::Switch{Symbol} = Switch{Symbol}(
+        [:Martin2008, :DeLucca2026], "-",
+        "L-H power threshold model used when `mode_transitions` is missing: `:Martin2008` (ITPA scaling with metallic wall, isotope, and ∇B drift corrections) or `:DeLucca2026` (first-principles scaling of arXiv:2605.00624, with density minimum)";
+        default=IMAS.default_L_to_H_model)
+    #== nn_predictor model and input sources ==#
+    nn_model::Switch{Symbol} = Switch{Symbol}(
+        [:fuse29, :fuse_efit], "-",
+        "Pedestal predictor used when `ne_from=:nn_predictor`: `:fuse29` (29 actuators including the 20 coil currents) or `:fuse_efit` (no coil currents; measured Ip, 14 boundary-shape quantities of the equilibrium and the loop voltage instead)";
+        default=:fuse29)
+    nn_efit_form::Switch{Symbol} = Switch{Symbol}(
+        [:single, :averaged], "-",
+        "fuse_efit form: `:single` (one network, the frozen delivered model) or `:averaged` (eight networks averaged every tick: lower error, ~10x the cost, 1.5 GB download)";
+        default=:single)
+    nn_state_source::Switch{Symbol} = Switch{Symbol}(
+        [:simulation, :replay], "-",
+        "Source of the fuse_efit plasma-state inputs (Ip, boundary shape, loop voltage): `:simulation` (FUSE's own evolving equilibrium and current diffusion, or GSLite's when coupled through ZMQ) or `:replay` (the experimental equilibrium in `act.ActorReplay.replay_dd`, to separate the model's error from the equilibrium's)";
+        default=:simulation)
     fpe_source::Switch{Symbol} = Switch{Symbol}([:zmq, :dd], "-", "Source of FPE actuator inputs for nn_predictor: `:zmq` (from ActorZMQ via dd._aux) or `:dd` (directly from dd fields, no ZMQ required)"; default=:zmq)
+    nn_ped_quantities::Switch{Symbol} = Switch{Symbol}(
+        [:ne_lh, :all], "-",
+        "NN predictor outputs to apply: `:ne_lh` (ne_ped and L/H classification only, Te/Ti from EPED/WPED) or `:all` (ne_ped, te_ped, ti_ped, and rotation from NN)";
+        default=:ne_lh)
+    nn_hmode_enter::Entry{T} = Entry{T}("-", "Pedestal predictor H-mode gate: enter H-mode when the predicted hmode probability rises above this (Schmitt trigger). Missing: the model's own default, 0.7 for fuse29 (docs/GATING.md of the model), the form's balanced validation threshold for fuse_efit (0.54 for `:single`)")
+    nn_hmode_exit::Entry{T} = Entry{T}("-", "Pedestal predictor H-mode gate: leave H-mode when the predicted hmode probability falls below this (must be <= nn_hmode_enter). Missing: the model's own default, 0.3 for fuse29, the form's conservative validation threshold for fuse_efit (0.50 for `:single`)")
+    nn_warmup_time::Entry{Float64} = Entry{Float64}("s", "The predictor's recurrent state starts from zero (shot start). If the simulation starts mid-shot, replay the actuators from this time on the model's 50 ms grid before the first prediction so the state is warmed up (~1 s is enough). Missing: start from a zero state at the first call.")
     #== display and debugging parameters ==#
     do_plot::Entry{Bool} = act_common_parameters(; do_plot=false)
 end
@@ -50,7 +73,7 @@ mutable struct ActorPedestal{D,P} <: CompoundAbstractActor{D,P}
     t_hl::Float64
     previous_time::Float64
     cp1d_transition::IMAS.core_profiles__profiles_1d{D}
-    nn_predictor::Union{Nothing,PedestalNN}
+    nn_predictor::Union{Nothing,Fuse29NN,FuseEfitNN}
     nn_prediction::Union{Nothing,NamedTuple}
 end
 
@@ -94,6 +117,21 @@ end
 function ActorPedestal(dd::IMAS.DD{D}, par::FUSEparameters__ActorPedestal{P}, act::ParametersAllActors{P}; kw...) where {D<:Real,P<:Real}
     logging_actor_init(ActorPedestal)
     par = OverrideParameters(par; kw...)
+
+    # The :ne_line branch of run_selected_pedestal_model temporarily overrides ne_from to
+    # :core_profiles before calling pedestal_density_tanh, so the NN density is computed and
+    # then discarded. The config still reads ne_from=:nn_predictor and nothing logs the
+    # override, which makes this combination look like the NN is driving the density when it
+    # is not. cases/D3D.jl selects :ne_line by default for every shot with experimental
+    # profiles, so this is the default a D3D user lands on.
+    if par.ne_from == :nn_predictor && par.density_match == :ne_line
+        @warn "ActorPedestal: ne_from=:nn_predictor with density_match=:ne_line — the $(par.nn_model) density is " *
+              "computed and then discarded (the :ne_line branch overrides ne_from to :core_profiles; the " *
+              "magnitude comes from the line-averaged target instead). To let the NN drive the density set " *
+              "ini.core_profiles.ne_setting=:ne_ped and act.ActorPedestal.density_match=:ne_ped *before* " *
+              "FUSE.init! — init_pulse_schedule asserts the two agree."
+    end
+
     eped_actor =
         ActorEPED(dd, act.ActorEPED; par.rho_nml, par.rho_ped, par.T_ratio_pedestal, par.Te_sep, par.ip_from, par.βn_from, ne_from=:core_profiles, zeff_from=:core_profiles)
     wped_actor =
@@ -137,38 +175,28 @@ function _step(actor::ActorPedestal{D,P}) where {D<:Real,P<:Real}
     par = actor.par
     cp1d = dd.core_profiles.profiles_1d[]
 
-    # Run NN predictor once per time step (provides ne_ped, Te_ped, Ti_ped,
-    # T_rot_ped, and the L/H classifier in a single ensemble call). Live ZMQ
-    # actuator signals (stored in dd._aux by ActorZMQ.receive!) are mapped onto
-    # the FPE channels; channels with no live source stay at the training mean
-    # via the per-channel z-score in normalized_signals.
+    # Run the pedestal predictor (par.nn_model: fuse29 or fuse_efit) once per time
+    # step. One call provides ne, Te, Ti and T_rot at rho_tor = 0.85 plus the
+    # H-mode probability; the recurrent state is kept on the model's own 50 ms
+    # grid (exactly one model tick per 50 ms of simulated time, however often the
+    # actor is evaluated within a step).
     if par.ne_from == :nn_predictor
-        if actor.nn_predictor === nothing
-            actor.nn_predictor = load_pedestal_nn()
-            @info "ActorPedestal: loaded NN pedestal predictor ensemble ($(length(actor.nn_predictor.bundles)) bundles) from $(actor.nn_predictor.onnx_dir)"
-        end
-        sequences, signal_mask = build_fpe_sequences_from_aux(actor.nn_predictor, dd; use_dd=(par.fpe_source == :dd))
-        # Live MSE history (from `dd._aux[:nn_history_buffer]` populated by
-        # end-of-shot `push_shot_history!` calls). When the buffer is empty we
-        # silently fall back to mean_normalized_history, equivalent to the
-        # pre-buffer behavior. norm_params_path stays `nothing` for now until
-        # the per-block source registries (compute_shot_stats) are wired —
-        # raw stats are biased but the buffer plumbing is exercised end-to-end.
-        history = mse_history_from_aux(dd, actor.nn_predictor)
-        actor.nn_prediction = predict_pedestal(actor.nn_predictor; sequences, signal_mask, history)
+        pedestal_nn_predict!(actor)
     end
-
     if !ismissing(par, :mode_transitions)
         causal_transition_time = IMAS.nearest_causal_time(sort!(collect(keys(par.mode_transitions))), dd.global_time).causal_time
         mode = par.mode_transitions[causal_transition_time]
     elseif par.ne_from == :nn_predictor && actor.nn_prediction !== nothing
-        mode = actor.nn_prediction.is_h_mode ? :H_mode : :L_mode
-    elseif IMAS.satisfies_h_mode_conditions(dd; threshold_multiplier=1.2)
+        nnp = actor.nn_prediction
+        @info "t = $(dd.global_time) s | $(par.nn_model): hmode_prob = $(round(nnp.hmode_prob; digits=3)) -> $(nnp.is_h_mode ? "H" : "L")-mode, ne(ρ=$(nnp.rho_ref)) = $(round(nnp.ne; digits=3))e19 m⁻³, ticks = $(nnp.n_ticks)"
+        # Hysteretic gate decided in pedestal_nn_advance! (enter > nn_hmode_enter, exit < nn_hmode_exit)
+        mode = nnp.is_h_mode ? :H_mode : :L_mode
+    elseif IMAS.satisfies_h_mode_conditions(dd; threshold_multiplier=1.2, model=par.LH_power_model)
         mode = :H_mode
-    elseif !IMAS.satisfies_h_mode_conditions(dd; threshold_multiplier=0.8)
+    elseif !IMAS.satisfies_h_mode_conditions(dd; threshold_multiplier=0.8, model=par.LH_power_model)
         mode = :L_mode
     elseif isempty(actor.state)
-        if IMAS.satisfies_h_mode_conditions(dd)
+        if IMAS.satisfies_h_mode_conditions(dd; model=par.LH_power_model)
             mode = :H_mode
         else
             mode = :L_mode
@@ -209,6 +237,7 @@ function _step(actor::ActorPedestal{D,P}) where {D<:Real,P<:Real}
                 actor.t_lh = -Inf
                 actor.t_hl = -Inf
                 actor.cp1d_transition = deepcopy(cp1d)
+                # save initial L-mode ratio for use in future H→L back-transitions
 
             elseif length(actor.state) >= 2 && actor.state[end-1:end] == [:L_mode, :H_mode]
                 # L to H
@@ -276,10 +305,13 @@ function _step(actor::ActorPedestal{D,P}) where {D<:Real,P<:Real}
             ω_edge_linear = (1.0 .- rho) * dωdr_nml
             ω_core[i_nml+1:end] = ω_edge_linear[i_nml+1:end]
             ω_core[1:i_nml] = ω_core[1:i_nml] .- ω_core[i_nml] .+ ω_edge_linear[i_nml]
-            for ion in cp1d.ion
-                ion.rotation_frequency_tor = ω_core
+            # ω_core is the rotation of the first ion: the ExB rotation follows from it,
+            # and the rotation of the other ions from the ExB rotation, by radial force balance
+            cp1d.ion[1].rotation_frequency_tor = ω_core
+            IMAS.ωtor2sonic!(cp1d; ind=1)
+            for ion in cp1d.ion[2:end]
+                IMAS.sonic2ωtor!(cp1d, ion)
             end
-            IMAS.ωtor2sonic!(cp1d)
 
         elseif par.rotation_model == :replay
             # Edge from replay, core from simulation (opposite of FluxMatcher)
@@ -333,6 +365,13 @@ function _finalize(actor::ActorPedestal{D,P}) where {D<:Real,P<:Real}
     @ddtime summary_ped.t_e.value = IMAS.interp1d(rho, cp1d.electrons.temperature).(position)
     @ddtime summary_ped.t_i_average.value = IMAS.interp1d(rho, cp1d.t_i_average).(position)
 
+    # uncertainty of the EPED-NN pedestal height, carried over to the pedestal temperatures
+    # (σ_frac is 0.0 when the model has no uncertainty to report, in which case nothing is written)
+    if actor.par.model == :EPED && actor.eped_actor.σ_frac > 0.0
+        @ddtime summary_ped.t_e.value_σ = @ddtime(summary_ped.t_e.value) * actor.eped_actor.σ_frac
+        @ddtime summary_ped.t_i_average.value_σ = @ddtime(summary_ped.t_i_average.value) * actor.eped_actor.σ_frac
+    end
+
     return actor
 end
 
@@ -374,16 +413,19 @@ function pedestal_density_tanh(dd::IMAS.DD, par::OverrideParameters{P,FUSEparame
 
     ne_old = copy(cp1d.electrons.density_thermal)
     if par.ne_from == :nn_predictor
-        @assert nn_prediction !== nothing "ne_from=:nn_predictor requires nn_prediction (call predict_density first)"
-        ne_ped_1e19 = sum(nn_prediction.predictions_physical) / length(nn_prediction.predictions_physical)
-        ne_ped = Float64(ne_ped_1e19) * 1e19 * density_factor
-        @info "ActorPedestal: nn_predictor ne_ped = $(round(ne_ped_1e19; digits=3)) x 10^19 m^-3"
+        @assert nn_prediction !== nothing "ne_from=:nn_predictor requires nn_prediction (call pedestal_nn_predict! first)"
+        # the predictors' `ne` is the electron density AT rho_tor = nn_prediction.rho_ref (0.85),
+        # valid in every regime — pin the profile there rather than at rho=0.9.
+        ne_ped = _nn_float64(nn_prediction.ne) * 1e19 * density_factor
+        rho_pin = nn_prediction.rho_ref
+        @info "ActorPedestal: nn_predictor ne(ρ=$(rho_pin)) = $(round(IMAS.force_float64(nn_prediction.ne) * density_factor; digits=3)) x 10^19 m^-3"
     else
         ne_ped = IMAS.get_from(dd, Val(:ne_ped), par.ne_from, rho09) * density_factor
+        rho_pin = rho09
     end
     cp1d.electrons.density_thermal[end] = ne_ped / 4.0
     ne = IMAS.blend_core_edge_Hmode(cp1d.electrons.density_thermal, rho, ne_ped, w_ped, par.rho_nml, par.rho_ped; method=:scale)
-    cp1d.electrons.density_thermal = ne = IMAS.ped_height_at_09(rho, ne, ne_ped)
+    cp1d.electrons.density_thermal = ne = _scale_profile_at(rho, ne, rho_pin, ne_ped)
     IMAS.unfreeze!(cp1d.electrons, :density)
     ratio = ne ./ ne_old
 
@@ -407,275 +449,672 @@ function pedestal_density_tanh(dd::IMAS.DD, par::OverrideParameters{P,FUSEparame
 end
 
 """
-    build_fpe_sequences_from_aux(nn::PedestalNN, dd::IMAS.DD; T::Integer=200) -> (Matrix{Float32}, Vector{Float32})
+    _scale_profile_at(rho, profile, rho_at, value)
 
-Build a `(T, 32)` raw-physical FPE input matrix and a length-32 `signal_mask`
-from the live ZMQ signals stored in `dd._aux` (populated by `ActorZMQ.receive!`)
-and standard IMAS fields. Channels that have no live data source are filled
-with the per-channel training mean (so they z-score to zero inside
-[`predict_pedestal`](@ref), equivalent to the "missing" / mean-input fallback)
-and their `signal_mask` bit stays 0.
-
-DIII-D ZMQ → FPE channel mapping:
-- `dd._aux[:zmq_Ip_avg].values`           -> `ip`         (plasma current, A)
-- `dd._aux[:zmq_pr15v].values`            -> `ipspr15v`   (P-coil 15 V regulator current, A)
-- `dd._aux[:zmq_Pohm].values`             -> `pohm`       (ohmic power, W; passthrough)
-- `dd._aux[:zmq_Pnbi].values`             -> `pinj`       (total NBI power, W → MW for FPE)
-- `dd._aux[:zmq_gas[a-e]_cal].values`     -> `gas[a-e]_cal` (calibrated gas flow)
-- `dd._aux[:zmq_I_coil].values[1]`        -> `ecoila`     (E-coil A bank, PCECOILA)
-- `dd._aux[:zmq_I_coil].values[4]`        -> `ecoilb`     (E-coil B bank, PCECOILB)
-- `dd._aux[:zmq_I_coil].values[7..15]`    -> `f1a..f9a`   (F-coil A bank currents, A)
-- `dd._aux[:zmq_I_coil].values[16..24]`   -> `f1b..f9b`   (F-coil B bank currents, A)
-- `dd.equilibrium.vacuum_toroidal_field.b0[end]` -> `bt` (T)
-
-`I_coil` is a 24-element vector of DIII-D PCS coil-current pointnames in this
-order (confirmed against the `PCSpcsRtnetCoilNames` MATLAB lookup):
-
-| idx | pointname | FPE channel |
-|----:|-----------|-------------|
-|  1  | PCECOILA  | `ecoila`    |
-|  2  | PCE89DN   | (unused)    |
-|  3  | PCE567UP  | (unused)    |
-|  4  | PCECOILB  | `ecoilb`    |
-|  5  | PCE89UP   | (unused)    |
-|  6  | PCE567DN  | (unused)    |
-|  7  | PCF1A     | `f1a`       |
-| ... | ...       | ...         |
-| 15  | PCF9A     | `f9a`       |
-| 16  | PCF1B     | `f1b`       |
-| ... | ...       | ...         |
-| 24  | PCF9B     | `f9b`       |
-
-PedestalPredictor's FPE only uses the two E-coils (`ecoila`, `ecoilb`); the
-internal C-coil segments at indices 2,3,5,6 (`PCE89DN`, `PCE567UP`, `PCE89UP`,
-`PCE567DN`) are not consumed. Bounds checks (`length(v) >= idx`) make the
-mapping safe against shorter `I_coil` vectors.
-
-All FPE channels are now wired to live sources.
-
-Returns:
-- `sequences::Matrix{Float32}` — `(T, 32)`, raw physical units, broadcast across time.
-- `signal_mask::Vector{Float32}` — length 32, 1.0 where a live value was found, 0.0 otherwise.
+Scale `profile` so that it equals `value` at `rho_at` (generalises
+`IMAS.ped_height_at_09`, which pins at rho = 0.9).
 """
-function build_fpe_sequences_from_aux(nn::PedestalNN, dd::IMAS.DD; T::Integer=200, use_dd::Bool=false)
-    # Initialize every channel to its training mean so an un-mapped channel
-    # z-scores to exactly zero (matching mean_normalized_history's convention).
-    sequences = repeat(reshape(nn.signal_means, 1, 32), T, 1)
-    mask = zeros(Float32, 32)
+function _scale_profile_at(rho::AbstractVector{<:Real}, profile::AbstractVector{<:Real}, rho_at::Real, value::Real)
+    return profile ./ IMAS.interp1d(rho, profile).(rho_at) .* value
+end
 
-    aux = getfield(dd, :_aux)
-    t_now = dd.global_time
-    mapped = String[]
+const PA_M3_PER_TORR_L = 0.133322 # 1 Torr·L/s = 0.133322 Pa·m³/s
 
-    function _set_channel!(name::AbstractString, value::Real)
-        idx = fpe_signal_index(nn, name)
-        if idx == 0
-            @warn "build_fpe_sequences_from_aux: FPE channel \"$name\" not in nn.signal_names; skipping"
-            return
+"""
+    fuse29_coil_convention_check(nn::Fuse29NN, coils, aux::Dict) -> Union{Nothing,String}
+
+Warn once per dd (flag `aux[:fuse29_coil_convention_checked]`) when the F-coil currents over the
+whole stored trace are implausible for DIII-D: all below 500 A (divided by the turns, the omas
+D3D mapping bug live since v0.96.0, not repaired by the loader) or any above 3× the training
+p99 (multiplied by the turns). A correct F-coil set peaks at 6–9 kA, a divided one near 154 A.
+Returns the message, `nothing` when the currents look right.
+"""
+function fuse29_coil_convention_check(nn::Fuse29NN, coils, aux)
+    get(aux, :fuse29_coil_convention_checked, false) && return nothing
+    aux[:fuse29_coil_convention_checked] = true
+    nn.actuator_ranges === nothing && return nothing
+    ch = nn.actuator_ranges["channels"]
+    fmax = 0.0
+    p99 = 0.0
+    nF = 0
+    for coil in coils
+        name = lowercase(strip(coil.name))
+        (length(name) == 3 && name[1] == 'f' && haskey(ch, name)) || continue
+        (ismissing(coil.current, :data) || isempty(coil.current.data)) && continue
+        nF += 1
+        fmax = max(fmax, maximum(abs, coil.current.data))
+        p99 = max(p99, max(abs(Float64(ch[name]["pct"]["1"])), abs(Float64(ch[name]["pct"]["99"]))))
+    end
+    nF == 0 && return nothing
+    msg = if fmax < 500.0
+        "fuse29: F-coil currents peak at $(round(fmax; digits=1)) A over the stored trace (training p99 ≈ $(round(p99; digits=0)) A): pf_active.coil[].current looks divided by turns_with_sign (omas D3D mapping ≥ v0.96.0, gafusion/omas#449); load the shot through case_parameters(:D3D) or call repair_pf_active_omas_turns!"
+    elseif fmax > 3p99
+        "fuse29: F-coil currents peak at $(round(fmax; digits=0)) A over the stored trace (training p99 ≈ $(round(p99; digits=0)) A): pf_active.coil[].current looks multiplied by turns_with_sign (amp-turns, not the per-turn current)"
+    else
+        nothing
+    end
+    msg === nothing || @warn msg
+    return msg
+end
+
+# Momentum carried per watt by a beam unit, relative to all its power being at the full energy: Σ_k f_k √k
+# over the energy components k = 1, 2, 3 (energy E / k, speed v / √k). `fP` holds the unit's power fractions
+# and `fI` its current fractions, as (component, time) arrays or `nothing`, read at samples `jP` and `jI`.
+# The power fractions are used when that sample has them, else those implied by the current fractions
+# (P_k ∝ f_k / k), else 1.
+function _nbi_momentum_weight(fP, jP::Int, fI, jI::Int)
+    for (F, j, by_current) in ((fP, jP, false), (fI, jI, true))
+        (F === nothing || !(1 <= j <= size(F, 2))) && continue
+        total = 0.0
+        weighted = 0.0
+        usable = true
+        for k in axes(F, 1)
+            f = F[k, j]
+            if !(isfinite(f) && f >= 0.0)
+                usable = false
+                break
+            end
+            power = by_current ? f / k : f
+            total += power
+            weighted += power * sqrt(k)
         end
-        sequences[:, idx] .= Float32(value)
-        mask[idx] = 1f0
-        push!(mapped, name)
+        usable && total > 0.0 && return weighted / total
+    end
+    return 1.0
+end
+
+# injected torque from the beam geometry, as a mean over the tick interval (time - period, time] of
+# Σ_units Σ_k 2 P_k R_tang / v_k × direction, over the energy components k. A beam of power P carries
+# momentum at the rate 2 P / v (P = Ṅ m v² / 2, force = Ṅ m v), as in ActorSimpleNB.
+#
+# This is what DIII-D's injected-torque signal (PTDATA bmstinj, the trained input) measures: in flat-top it
+# reads 2.07 N·m on 193190 and 6.38 N·m on 199055, and this estimate gives 2.09 N·m and 5.85 N·m (the
+# launched power in `dd` is 7 % above and 6 % below PTDATA's on those shots). With all the power at the full
+# energy it would be 1.86 N·m and 5.18 N·m.
+#
+# Energy and fractions are read sample by sample, not at `time`: DIII-D beams are chopped, and the stored
+# energy and fractions of a beam are zero while it is off, so one sample taken in an off phase would drop a
+# beam that delivered power during the interval.
+function _nbi_torque_estimate(dd::IMAS.DD, time::Float64, period::Float64)
+    tinj = 0.0
+    found = false
+    fraction_data(field) = (ismissing(field, :data) || isempty(field.data)) ? nothing : field.data
+    for unit in dd.nbi.unit
+        (ismissing(unit.power_launched, :data) || isempty(unit.power_launched.data)) && continue
+        (ismissing(unit.energy, :data) || isempty(unit.energy.data)) && continue
+        isempty(unit.beamlets_group) && continue
+        bg = unit.beamlets_group[1]
+        ismissing(bg, :tangency_radius) && continue
+        tP, P = unit.power_launched.time, unit.power_launched.data
+        tE, E = unit.energy.time, unit.energy.data
+        (isempty(tP) || length(tP) != length(P) || length(tE) != length(E)) && continue
+        E_peak = maximum(E)
+        E_peak > 0.0 || continue
+        A = ismissing(unit.species, :a) ? 2.0 : unit.species.a
+        dir = ismissing(bg, :direction) ? 1 : (bg.direction == 0 ? 1 : sign(bg.direction))
+        fP = fraction_data(unit.beam_power_fraction)
+        fI = fraction_data(unit.beam_current_fraction)
+        nP = fP === nothing ? 0 : size(fP, 2)
+        nI = fI === nothing ? 0 : size(fI, 2)
+        tfP = (nP == 0 || ismissing(unit.beam_power_fraction, :time)) ? Float64[] : unit.beam_power_fraction.time
+        tfI = (nI == 0 || ismissing(unit.beam_current_fraction, :time)) ? Float64[] : unit.beam_current_fraction.time
+        # sample of another trace (n samples at times tx) that goes with power sample i
+        at(tx, n, i) = n == length(tP) ? i : (length(tx) == n ? clamp(searchsortedlast(tx, tP[i]), 1, n) : clamp(i, 1, n))
+
+        i1 = searchsortedlast(tP, time - period) + 1
+        i2 = searchsortedlast(tP, time)
+        if i2 < i1   # no sample in the interval: the latest one at or before `time` (the first one before the record starts)
+            i1 = i2 = clamp(i2, 1, length(tP))
+        end
+        acc = 0.0
+        for i in i1:i2
+            P[i] > 0.0 || continue
+            Ei = E[at(tE, length(E), i)]
+            Ei > 0.0 || (Ei = E_peak)
+            vb = sqrt(2.0 * Ei * IMAS.mks.e / (A * IMAS.mks.m_u)) # energy in eV
+            weight = _nbi_momentum_weight(fP, nP == 0 ? 0 : at(tfP, nP, i), fI, nI == 0 ? 0 : at(tfI, nI, i))
+            acc += 2.0 * P[i] / vb * bg.tangency_radius * dir * weight
+        end
+        tinj += acc / (i2 - i1 + 1)
+        found = true
+    end
+    return found ? tinj : nothing
+end
+
+# ── Input sourcing shared by the pedestal predictors (fuse29 and fuse_efit) ──
+
+# Latest causal sample (t_i <= time) of a `(times=..., values=...)` record that ActorZMQ keeps in
+# dd._aux; falls back to the first sample if all entries are in the future (e.g. just after a rewind).
+function _nn_aux_value_at(aux, key::Symbol, time::Float64)
+    haskey(aux, key) || return nothing
+    rec = aux[key]
+    (hasproperty(rec, :times) && hasproperty(rec, :values)) || return nothing
+    isempty(rec.times) && return nothing
+    idx = findlast(τ -> τ <= time + 1e-9, rec.times)
+    idx === nothing && (idx = 1)
+    return rec.values[idx]
+end
+
+# Mean of the samples of such a record over the tick interval (time - period, time], the same convention as
+# `_nn_window_mean` for the `:dd` source; the latest causal sample when the interval holds none (a host that
+# exchanges less often than once per tick). One sample per tick gives that sample.
+function _nn_aux_window_mean(aux, key::Symbol, time::Float64, period::Float64)
+    haskey(aux, key) || return nothing
+    rec = aux[key]
+    (hasproperty(rec, :times) && hasproperty(rec, :values)) || return nothing
+    isempty(rec.times) && return nothing
+    idx = findall(τ -> time - period + 1e-9 < τ <= time + 1e-9, rec.times)
+    isempty(idx) && return _nn_aux_value_at(aux, key, time)
+    return sum(rec.values[idx]) / length(idx)
+end
+
+function _nn_interp_at(t::AbstractVector, y::AbstractVector, time::Float64, scheme::Symbol)
+    (isempty(t) || length(t) != length(y)) && return nothing
+    length(t) == 1 && return y[1]
+    return IMAS.interp1d(t, y, scheme)(time)
+end
+
+# Mean of `y` over the tick interval (time - period, time], for sources that are
+# modulated faster than the tick. Point-sampling those is not a coarse estimate but
+# a wrong one: DIII-D beams are chopped, and because the chop period divides the
+# 50 ms tick the sample lands on the same phase every tick — for shot 200000 that
+# reads 0 MW at every tick from t = 2.5 to 4.0 s while the true mean is 0.95 MW.
+# The training convention is a windowed mean as well (IO_CONTRACT.md: actuators are
+# a 3-tap causal box over 20 ms samples, i.e. ~(t_k - 60 ms, t_k]).
+# Falls back to point sampling when the trace is too coarse to average.
+function _nn_window_mean(t::AbstractVector, y::AbstractVector, time::Float64, period::Float64)
+    (isempty(t) || length(t) != length(y)) && return nothing
+    length(t) == 1 && return y[1]
+    lo = time - period
+    n = 0
+    acc = zero(float(eltype(y)))
+    @inbounds for k in eachindex(t)
+        if lo < t[k] <= time
+            acc += y[k]
+            n += 1
+        end
+    end
+    n == 0 && return _nn_interp_at(t, y, time, :constant)
+    return acc / n
+end
+
+"""
+    _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float64, period::Float64) -> Dict{String,Float64}
+
+The actuator channels that fuse29 and fuse_efit share, for the `period` interval
+ending at `time`, in the models' physical units. Only channels that have a
+source appear in the result:
+
+| key | units | `:zmq` | `:dd` |
+|---|---|---|---|
+| `pinj` | MW | `dd._aux[:zmq_Pnbi]` (W) / 1e6 | Σ `dd.pulse_schedule.nbi.unit[].power.reference` (W) / 1e6, window mean |
+| `tinj` | N·m | Σ `dd._aux[:zmq_tinj_per_beam]`; else Σ NBI `core_sources` `torque_tor` within one tick of `time`; else the beam geometry as `:dd` | injected torque from the beam geometry, Σ `dd.nbi.unit[]` Σ_k 2 P_k R_tang / v_k × direction over the energy components (window mean of the launched power); without beam data, Σ NBI `core_sources` `torque_tor` within one tick of `time` |
+| `ech` | MW | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.pulse_schedule.ec.beam[].power_launched.reference` (W) / 1e6, window mean; without EC in the pulse schedule Σ `dd.ec_launchers.beam[].power_launched` |
+| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.pulse_schedule.density_control.valve[]` named `GASA..GASE`, `flow_rate.reference`; without scheduled flows `dd.gas_injection.valve[]`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
+| `bt` | T (signed) | `dd.equilibrium.vacuum_toroidal_field.b0` at `time` | same |
+"""
+function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float64, period::Float64)
+    vals = Dict{String,eltype(dd)}()   # dual numbers of a dual dd keep their derivatives
+    aux = getfield(dd, :_aux)
+
+    function _set!(name::AbstractString, value)
+        value === nothing && return
+        isfinite(value) || return
+        vals[name] = value
         return
     end
+    _window_mean(t, y) = _nn_window_mean(t, y, time, period)
 
-    # Latest causal sample (t_i <= t_now); fall back to the first sample if all
-    # entries are in the future (e.g. just after a time-rewind).
-    function _aux_value_at(key::Symbol)
-        haskey(aux, key) || return nothing
-        rec = aux[key]
-        (hasproperty(rec, :times) && hasproperty(rec, :values)) || return nothing
-        isempty(rec.times) && return nothing
-        idx = findlast(τ -> τ <= t_now, rec.times)
-        idx === nothing && (idx = 1)
-        return rec.values[idx]
-    end
-
-    # Scalar mappings.
-    # Units reconciliation between the ZMQ wire (A / W / N·m) and the FPE
-    # training set (inspect per-bundle `normalization_params.json::means/stds`
-    # alongside `onnx_models/fpe_pre_normalization_params.json`):
-    # - `ip`       : wire A, training A (edensfit89 bundle mean≈3.5e4, std≈2e5)  -> passthrough
-    # - `ipspr15v` : wire A, training MA (bundle mean≈0.07, std≈1.06)            -> /1e6
-    # - `pohm`     : wire W, training W (bundle mean≈4e5, std≈4e5)               -> passthrough
-    # - `pinj`     : wire W, training MW (bundle mean≈2.8, std≈194)              -> /1e6
-    # - `ech_total`: wire W, training MW (bundle mean≈2.2, std≈6.0)              -> /1e6
-    # - `tinj`     : wire N·m, training N·m (bundle mean≈2.2, std≈2.4)           -> passthrough
-    if use_dd
-        # dd path: read FPE inputs directly from dd fields (no ZMQ required)
-        t_now = dd.global_time
-
-        # ip
-        if !isempty(dd.equilibrium.time_slice)
-            _set_channel!("ip", dd.equilibrium.time_slice[].global_quantities.ip)
-        end
-
-        # pohm — from core_sources ohmic source
-        ohmic_srcs = IMAS.findall(dd.core_sources.source, "identifier.name" => "ohmic")
-        if !isempty(ohmic_srcs) && !isempty(first(ohmic_srcs).profiles_1d)
-            _set_channel!("pohm", IMAS.total_power_source(first(ohmic_srcs).profiles_1d[end]))
-        end
-
-        # pinj — total NBI power from pulse_schedule
+    if source == :dd
+        # pinj — total NBI power from pulse_schedule (W -> MW)
         if !isempty(dd.pulse_schedule.nbi.unit) && !isempty(dd.pulse_schedule.nbi.time)
             Pnbi = 0.0
-            nbi_time = dd.pulse_schedule.nbi.time
+            found = false
             for unit in dd.pulse_schedule.nbi.unit
                 if !ismissing(unit.power, :reference) && !isempty(unit.power.reference)
-                    Pnbi += IMAS.interp1d(nbi_time, unit.power.reference, :constant)(t_now)
+                    v = _window_mean(dd.pulse_schedule.nbi.time, unit.power.reference)
+                    v === nothing && continue
+                    Pnbi += v
+                    found = true
                 end
             end
-            _set_channel!("pinj", Pnbi / 1e6)
+            found && _set!("pinj", Pnbi / 1e6)
         end
 
-        # pech — total EC power from ec_launchers
-        if !isempty(dd.ec_launchers.beam)
-            Pech = 0.0
+        # ech — total EC power (W -> MW): the scheduled launched power, as for the beams; without EC in the pulse
+        # schedule the launched power in ec_launchers (in a time-dependent simulation the EC actor writes that one
+        # at each step from the pulse schedule, smoothed and clipped)
+        ps_ec = dd.pulse_schedule.ec
+        Pech = 0.0
+        found = false
+        if !ismissing(ps_ec, :time) && !isempty(ps_ec.time)
+            for beam in ps_ec.beam
+                if !ismissing(beam.power_launched, :reference) && !isempty(beam.power_launched.reference)
+                    v = _window_mean(ps_ec.time, beam.power_launched.reference)
+                    v === nothing && continue
+                    Pech += v
+                    found = true
+                end
+            end
+        end
+        if !found
             for beam in dd.ec_launchers.beam
                 if !ismissing(beam, :power_launched) && !isempty(beam.power_launched.time)
-                    Pech += IMAS.interp1d(beam.power_launched.time, beam.power_launched.data, :constant)(t_now)
+                    v = _window_mean(beam.power_launched.time, beam.power_launched.data)
+                    v === nothing && continue
+                    Pech += v
+                    found = true
                 end
             end
-            _set_channel!("ech_total", Pech / 1e6)
+        end
+        found && _set!("ech", max(0.0, Pech) / 1e6)      # a measured schedule has noise around zero
+
+        # gasa..gase_cal — gas valve flows (IMAS Pa·m³/s -> Torr·L/s), when the loader provides them.
+        # From the pulse schedule when it carries them, as for the beam power: a time-dependent simulation trims
+        # every time series of `dd` but the pulse schedule to its start time, and no actor evolves the valves, so
+        # `dd.gas_injection` would hold each flow at its value at the start of the simulation for the whole run.
+        dc = dd.pulse_schedule.density_control
+        scheduled = !ismissing(dc, :time) && any(!ismissing(valve.flow_rate, :reference) && !isempty(valve.flow_rate.reference) for valve in dc.valve)
+        if scheduled
+            for valve in dc.valve
+                (ismissing(valve, :name) || ismissing(valve.flow_rate, :reference)) && continue
+                m = match(r"^GAS([A-E])", uppercase(strip(valve.name)))
+                m === nothing && continue
+                v = _window_mean(dc.time, valve.flow_rate.reference)
+                v === nothing && continue
+                _set!("gas$(lowercase(m.captures[1]))_cal", v / PA_M3_PER_TORR_L)
+            end
+        else
+            for valve in dd.gas_injection.valve
+                m = match(r"^GAS([A-E])", uppercase(strip(valve.name)))
+                m === nothing && continue
+                if !ismissing(valve.flow_rate, :data) && !isempty(valve.flow_rate.data)
+                    v = _window_mean(valve.flow_rate.time, valve.flow_rate.data)
+                    v === nothing && continue
+                    _set!("gas$(lowercase(m.captures[1]))_cal", v / PA_M3_PER_TORR_L)
+                end
+            end
         end
 
-        # ipspr15v, gasa..gase_cal, ecoila, ecoilb, f1a..f9b — not available from dd; fall back to training mean
-
-    else
-        # zmq path: read FPE inputs from dd._aux populated by ActorZMQ.receive!
-        let v = _aux_value_at(:zmq_Ip_avg);  v === nothing || _set_channel!("ip",       v); end
-        let v = _aux_value_at(:zmq_pr15v);   v === nothing || _set_channel!("ipspr15v", v / 1e6); end
-        let v = _aux_value_at(:zmq_Pohm);    v === nothing || _set_channel!("pohm", v); end
-        let v = _aux_value_at(:zmq_Pnbi);    v === nothing || _set_channel!("pinj", v / 1e6); end
-        let v = _aux_value_at(:zmq_Pech);    v === nothing || _set_channel!("ech_total", v / 1e6); end
+    elseif source == :zmq
+        # means over the tick, as for the `:dd` source and as in the training data: a sample taken at the
+        # exchange time alone can sit on the same phase of a modulated source at every tick
+        let v = _nn_aux_window_mean(aux, :zmq_Pnbi, time, period); v === nothing || _set!("pinj", v / 1e6); end
+        let v = _nn_aux_window_mean(aux, :zmq_Pech, time, period); v === nothing || _set!("ech", v / 1e6); end
         for (k, name) in zip(
                 (:zmq_gasa_cal, :zmq_gasb_cal, :zmq_gasc_cal, :zmq_gasd_cal, :zmq_gase_cal),
                 ("gasa_cal",    "gasb_cal",    "gasc_cal",    "gasd_cal",    "gase_cal"))
-            v = _aux_value_at(k)
-            v === nothing || _set_channel!(name, v)
+            v = _nn_aux_window_mean(aux, k, time, period)
+            v === nothing || _set!(name, v)
         end
 
-        # PCS coil currents
-        let v = _aux_value_at(:zmq_I_coil)
+    else
+        error("pedestal NN inputs: source must be :zmq or :dd, got $(repr(source))")
+    end
+
+    # tinj — the *injected* torque, which is what the models were trained on (PTDATA bmstinj). In :zmq mode
+    # that is the measured value streamed by GSLite (dd._aux[:zmq_tinj_per_beam], summed over beams), with
+    # the model torque in core_sources (NBI identifier index = 2) and then the beam geometry as fallbacks,
+    # as before. In :dd mode it is the beam-geometry estimate from the launched power first, which follows
+    # the measurement to +1 % (193190) and -8 % (199055), and the model torque only without beam data: that
+    # is the torque the beam actor deposits, and on 199055 it was 16 % to 22 % above bmstinj, enough to
+    # raise the predicted pedestal rotation by 2 to 4 krad/s in both models.
+    # The beam actor itself is never rescaled: its energy/particles/current/momentum outputs stay mutually
+    # consistent, and only this NN input is pinned to the injected torque.
+    tinj_set = false
+    if source == :zmq
+        let v = _nn_aux_window_mean(aux, :zmq_tinj_per_beam, time, period)
             if v !== nothing
-                length(v) >= 1 && _set_channel!("ecoila", v[1])
-                length(v) >= 4 && _set_channel!("ecoilb", v[4])
-                f_names = ("f1a","f2a","f3a","f4a","f5a","f6a","f7a","f8a","f9a",
-                           "f1b","f2b","f3b","f4b","f5b","f6b","f7b","f8b","f9b")
+                _set!("tinj", sum(v))
+                tinj_set = true
+            end
+        end
+    end
+    if !tinj_set && source == :dd
+        v = _nbi_torque_estimate(dd, time, period)
+        if v !== nothing
+            _set!("tinj", v)
+            tinj_set = true
+        end
+    end
+    # Model torque only when core_sources were computed within one tick of `time`:
+    # on an experimental dd straight from init! they exist at simulation_start only,
+    # and holding that value for the whole shot (0.11 N m on 200000 with 3.5 MW of
+    # beams) would be far off.
+    tinj = 0.0
+    found_tinj = false
+    for src in dd.core_sources.source
+        if src.identifier.index == 2 && !isempty(src.global_quantities)
+            gq_times = [gq.time for gq in src.global_quantities]
+            k = argmin(abs.(gq_times .- time))
+            abs(gq_times[k] - time) <= period + 1e-9 || continue
+            gq = src.global_quantities[k]
+            if !ismissing(gq, :torque_tor)
+                tinj += gq.torque_tor
+                found_tinj = true
+            end
+        end
+    end
+    if !tinj_set && found_tinj
+        _set!("tinj", tinj)
+    elseif !tinj_set
+        v = _nbi_torque_estimate(dd, time, period)
+        v === nothing || _set!("tinj", v)
+    end
+
+    # bt — signed vacuum toroidal field at `time` for both paths
+    # (b0's time coordinate is dd.equilibrium.time, resolved by get_time_array)
+    let vtf = dd.equilibrium.vacuum_toroidal_field
+        if !ismissing(vtf, :b0) && !isempty(vtf.b0)
+            v = try
+                IMAS.get_time_array(vtf, :b0, time, :constant)
+            catch
+                time <= dd.equilibrium.time[1] ? vtf.b0[1] : vtf.b0[end]
+            end
+            _set!("bt", v)
+        end
+    end
+
+    return vals
+end
+
+"""
+    build_fuse29_actuators(nn::Fuse29NN, dd::IMAS.DD; source::Symbol=:zmq, time::Float64=dd.global_time) -> (u::Vector{Float32}, live::Vector{Bool})
+
+Assemble the 29-channel fuse29 actuator vector, in **raw physical units** and
+in `FUSE29_ACTUATOR_NAMES` order, for the 50 ms interval ending at `time`.
+Channels with no source are left at the training-split **median** (the model
+authors' recommended stand-in; the mean vector is jointly unphysical and zeros
+put the coil channels several sigma out) and their `live` flag stays `false`.
+
+`source = :zmq` reads the live GSLite signals stored in `dd._aux` by
+`ActorZMQ.receive!` (mean of the samples in the tick ending at `time`, else the latest causal sample); `source = :dd` reads
+standard IMAS fields (no ZMQ required).
+
+| channel | units | `:zmq` | `:dd` |
+|---|---|---|---|
+| `pinj` | MW | `dd._aux[:zmq_Pnbi]` (W) / 1e6 | Σ `dd.pulse_schedule.nbi.unit[].power.reference` (W) / 1e6 |
+| `tinj` | N·m | Σ `dd._aux[:zmq_tinj_per_beam]` (measured, from GSLite wire; fallbacks: model `torque_tor`, then the beam geometry) | injected torque from the beam geometry, Σ `dd.nbi.unit[]` Σ_k 2 P_k R_tang / v_k × direction over the energy components (window mean of the launched power); without beam data, Σ `dd.core_sources` NBI (`identifier.index == 2`) `global_quantities` `torque_tor` at `time` (within one tick) |
+| `ech_total` | MW † | `dd._aux[:zmq_Pech]` (W) / 1e6 | Σ `dd.pulse_schedule.ec.beam[].power_launched.reference` (W) / 1e6; without EC in the pulse schedule Σ `dd.ec_launchers.beam[].power_launched` |
+| `f1a..f9b` | A | `dd._aux[:zmq_I_coil][7..24]` (PCF1A..PCF9B) | `replay_dd.pf_active.coil` (else `dd`) named `F1A..F9B`, `current` as stored (the IMAS per-turn current is the PTDATA signal; see the convention note) |
+| `ecoila`, `ecoilb` | A | `dd._aux[:zmq_I_coil][1]`, `[4]` (PCECOILA, PCECOILB) | `replay_dd.pf_active.coil` (else `dd`) named `ECOILA`, `ECOILB`, as stored |
+| `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.pulse_schedule.density_control.valve[]` named `GASA..GASE`, `flow_rate.reference`; without scheduled flows `dd.gas_injection.valve[]`, `flow_rate` (Pa·m³/s → Torr·L/s, window mean) |
+| `bt` | T (signed) | `dd.equilibrium.vacuum_toroidal_field.b0` at `time` | same |
+
+`I_coil` is the 24-element PCS coil-current vector (PCECOILA, PCE89DN, PCE567UP,
+PCECOILB, PCE89UP, PCE567DN, PCF1A..PCF9A, PCF1B..PCF9B); the internal C-coil
+segments at 2,3,5,6 are not model inputs.
+
+† `ech_total` carries a scale factor inherited from the upstream DIII-D
+pipeline: its training p99 is ~30 "MW", above the installed ECH power, and the
+median is 0. A nominal-MW value sits inside the training distribution, so pass
+MW and let `fuse29_check_units` judge; treat a mismatch on this channel as
+expected rather than as evidence the wiring is wrong.
+
+The predecessor's `pohm`, `ip` and `ipspr15v` inputs are gone: they are plasma
+responses, not commands, and fuse29 deliberately does not take them.
+
+Coil-current convention: IMAS stores `pf_active.coil[].current` per turn, and for the DIII-D
+F-coils (one 55–58-turn element) that per-turn current is the PTDATA signal itself: a
+free-boundary refit of the EFIT02 boundary (shot 200000, 3.04 s) needs F6A = −227.7 kA-turns
+= −4.14 kA × 55, the undivided PTDATA value, on every F-coil. fuse29 was trained on PTDATA,
+so the current is read as stored. The omas D3D mapping divides the F-coil PTDATA by the turns
+(gafusion/omas#449: added as dead code in v0.92.0, live since v0.96.0, 2026-04-08), so a dd exported with it (FDP export,
+any fetch on a released omas) carries F-coils 55–58× too small; `case_parameters(:D3D)`
+repairs that (`repair_pf_active_omas_turns!`) and `fuse29_coil_convention_check` warns once
+per dd when the F-coil currents are implausible either way. Verified on shots 199055 and
+200000 (FDP exports): H-mode gate agreement with the LH analysis 99 % / 97 % with repaired
+currents, 14 % / 58 % with the divided ones.
+"""
+function build_fuse29_actuators(nn::Fuse29NN, dd::IMAS.DD; source::Symbol=:zmq, time::Float64=dd.global_time,
+                                replay_dd::Union{Nothing,IMAS.DD}=nothing)
+    u = fuse29_median_actuators(nn)
+    if eltype(dd) <: ForwardDiff.Dual
+        u = convert(Vector{eltype(dd)}, u)   # the actuators keep their derivatives; `fuse29_step` then runs the Julia graph
+    end
+    live = falses(FUSE29_N_ACTUATORS)
+    aux = getfield(dd, :_aux)
+
+    function _set!(name::AbstractString, value)
+        value === nothing && return
+        isfinite(value) || return
+        idx = findfirst(==(name), nn.actuator_names)
+        idx === nothing && error("build_fuse29_actuators: channel \"$name\" is not in the bundle contract")
+        u[idx] = value
+        live[idx] = true
+        return
+    end
+
+    # heating, torque, fuelling and field: shared with fuse_efit (`ech` is fuse29's `ech_total`)
+    for (name, value) in _pedestal_nn_common_actuators(dd; source, time, period=nn.period_s)
+        _set!(name == "ech" ? "ech_total" : name, value)
+    end
+
+    if source == :dd
+        # coil currents from dd.pf_active — DIII-D names as loaded from the OMFIT/D3D machine mapping
+        coil_name_map = Dict(
+            "ECOILA" => "ecoila", "ECOILB" => "ecoilb",
+            "F1A" => "f1a", "F2A" => "f2a", "F3A" => "f3a", "F4A" => "f4a", "F5A" => "f5a",
+            "F6A" => "f6a", "F7A" => "f7a", "F8A" => "f8a", "F9A" => "f9a",
+            "F1B" => "f1b", "F2B" => "f2b", "F3B" => "f3b", "F4B" => "f4b", "F5B" => "f5b",
+            "F6B" => "f6b", "F7B" => "f7b", "F8B" => "f8b", "F9B" => "f9b"
+        )
+        # Prefer the experimental coil currents when a replay dd is available. The
+        # free-boundary solver overwrites dd.pf_active.coil[].current every step
+        # (ActorFRESCO._finalize -> VacuumFields.set_current_per_turn!), and in :dd
+        # mode nothing constrains that solve to the real machine: recovering "some"
+        # coil set that reproduces the boundary is an underdetermined problem, so the
+        # currents it lands on are physically fine but unrelated to PTDATA — on shot
+        # 199055 they run from 9x too large to sign-flipped. The contract wants the
+        # PTDATA point, which is what the replay dd still carries. Reading it back
+        # took the mode gate from 75/100 to 100/100 and ne from 26.2% to 12.7%.
+        coil_source = replay_dd === nothing ? dd.pf_active.coil : replay_dd.pf_active.coil
+        isempty(coil_source) && (coil_source = dd.pf_active.coil)
+        for coil in coil_source
+            ch_name = get(coil_name_map, uppercase(strip(coil.name)), nothing)
+            ch_name === nothing && continue
+            if !ismissing(coil.current, :data) && !isempty(coil.current.data)
+                # As stored: the IMAS per-turn current of a DIII-D F-coil is the PTDATA signal
+                # (see the convention note in the docstring). A dd exported by the omas D3D
+                # mapping of v0.96.0+ holds PTDATA / turns (F6A -53.6 A instead of -3065 A on
+                # 199055) and must be repaired by the loader first. Coils are the strongest
+                # channel group for ne (f6b: dne = 3.22 in sensitivity_s0.json, four times pinj).
+                v = _nn_interp_at(coil.current.time, coil.current.data, time, :linear)
+                v === nothing && continue
+                _set!(ch_name, v)
+            end
+        end
+        fuse29_coil_convention_check(nn, coil_source, aux)
+
+    elseif source == :zmq
+        let v = _nn_aux_value_at(aux, :zmq_I_coil, time)
+            if v !== nothing
+                length(v) >= 1 && _set!("ecoila", v[1])
+                length(v) >= 4 && _set!("ecoilb", v[4])
+                f_names = ("f1a", "f2a", "f3a", "f4a", "f5a", "f6a", "f7a", "f8a", "f9a",
+                           "f1b", "f2b", "f3b", "f4b", "f5b", "f6b", "f7b", "f8b", "f9b")
                 for (k, name) in enumerate(f_names)
                     length(v) >= 6 + k || break
-                    _set_channel!(name, v[6+k])
+                    _set!(name, v[6+k])
                 end
             end
         end
     end
 
-    # tinj — NBI torque from core_sources for both paths (NBI identifier index = 2)
-    tinj = 0.0
-    for src in dd.core_sources.source
-        if src.identifier.index == 2 && !isempty(src.global_quantities)
-            gq = src.global_quantities[]
-            if !ismissing(gq, :torque_tor)
-                tinj += gq.torque_tor
+    return u, live
+end
+
+"""
+    fuse29_predict!(actor::ActorPedestal)
+
+Advance the fuse29 pedestal predictor to `dd.global_time` and store the result
+in `actor.nn_prediction`. Loads the model lazily (cached per process) and keeps
+the per-shot recurrent state in `dd._aux[:fuse29]` (a [`Fuse29Tracker`](@ref)),
+so the model sees exactly one tick per 50 ms of simulated time regardless of
+how often the actor is evaluated: catch-up ticks when the host step is longer
+than 50 ms, zero-order hold when it is shorter, re-step from the last committed
+state on a repeated/iterated step, and a fresh zero state (with a warning) when
+time is rewound. `par.nn_warmup_time` replays the actuators from that time on
+the first call so a mid-shot start does not begin from a cold state (the model
+needs ~1 s to settle from zeros).
+
+The H-mode gate defaults to enter > 0.7, leave < 0.3 (`nn_hmode_enter` /
+`nn_hmode_exit` override it). Every tick is also recorded in
+`dd._aux[:pedestal_nn_history]` (see [`pedestal_nn_history`](@ref)).
+
+`nn_prediction` fields: `ne` (1e19 m⁻³), `te_ped`, `ti_ped` (keV), `t_rot_ped`
+(krad/s) — profile values at `rho_ref` = 0.85, valid in every regime;
+`neped_prmtan`, `teped_prmtan`, `rho_sym`, `ne_top_loc` — tanh-fit pedestal
+height/location, `NaN` unless `is_h_mode`; `hmode_prob`, `is_h_mode` (Schmitt
+trigger with `nn_hmode_enter`/`nn_hmode_exit`), `raw`, `rho_ref`, `time`, `n_ticks`.
+"""
+function fuse29_predict!(actor::ActorPedestal)
+    dd = actor.dd
+    par = actor.par
+
+    if !(actor.nn_predictor isa Fuse29NN)
+        actor.nn_predictor = load_pedestal_nn()
+        @info "ActorPedestal: loaded fuse29 pedestal predictor $(actor.nn_predictor)"
+    end
+    nn = actor.nn_predictor::Fuse29NN
+    aux = getfield(dd, :_aux)
+    # experimental dd kept aside by init!, still holding the PTDATA coil currents
+    replay_dd = ismissing(actor.act.ActorReplay, :replay_dd) ? nothing : actor.act.ActorReplay.replay_dd
+    t_now = dd.global_time
+    eps = 1e-3 * nn.period_s
+
+    tr = get(aux, :fuse29, nothing)
+    if !(tr isa Fuse29Tracker) || t_now < tr.committed_time - eps
+        if tr isa Fuse29Tracker
+            @warn "ActorPedestal: fuse29 time rewound from $(tr.committed_time) s to $t_now s; restarting the recurrent state from zero"
+        end
+        t_start = t_now - nn.period_s
+        if !ismissing(par, :nn_warmup_time)
+            t_start = min(par.nn_warmup_time, t_start)
+        end
+        tr = Fuse29Tracker(nn, t_start)
+        aux[:fuse29] = tr
+        # Hand-off time: ticks before this are replay, ticks from here on are live.
+        aux[:fuse29_handoff] = t_now
+    end
+    handoff = get(aux, :fuse29_handoff, t_now)
+
+    last_u = fill(NaN32, FUSE29_N_ACTUATORS)
+    function actuators_at(t::Float64)
+        # Warm-up (replay) steps read FUSE's own stored experimental traces even when
+        # the live path is :zmq. GSLite pushes current values only, so `dd._aux` holds
+        # no pre-history and a :zmq warm-up would feed the training median on all 29
+        # channels, which is worse than not warming up at all. `dd` carries the whole
+        # shot from `init!`, so the replay phase can source from it and the live phase
+        # switches to the wire at hand-off.
+        src = t < handoff - eps ? :dd : par.fpe_source
+        u, live = build_fuse29_actuators(nn, dd; source=src, time=t, replay_dd)
+        u_values = eltype(u) <: ForwardDiff.Dual ? IMAS.force_float64.(u) : u
+        if !tr.units_checked && src == par.fpe_source
+            tr.units_checked = true
+            for w in fuse29_check_units(nn, u_values)
+                @warn "ActorPedestal: fuse29 unit check — $w"
+            end
+            missing_ch = [String(name) for (name, l) in zip(nn.actuator_names, live) if !l]
+            if !isempty(missing_ch)
+                @warn "ActorPedestal: fuse29 channels with no `$(par.fpe_source)` source, held at the training median: $(join(missing_ch, ", "))"
             end
         end
-    end
-    _set_channel!("tinj", tinj)
-
-    # bt — from dd.equilibrium for both paths
-    if !isempty(dd.equilibrium.vacuum_toroidal_field.b0)
-        _set_channel!("bt", dd.equilibrium.vacuum_toroidal_field.b0[end])
+        exc = fuse29_in_distribution(nn, u_values)
+        isempty(exc) || @debug "ActorPedestal: fuse29 actuators outside training p1..p99 at t=$t s" excursions = exc
+        last_u .= u_values
+        return u
     end
 
-    if isempty(mapped)
-        @debug "ActorPedestal: nn_predictor — no live FPE channels available; running on training means"
-    else
-        @debug "ActorPedestal: nn_predictor mapped $(length(mapped)) live FPE channels: $(mapped)"
-    end
-
-    return sequences, mask
+    enter = ismissing(par, :nn_hmode_enter) ? FUSE29_HMODE_ENTER : Float64(par.nn_hmode_enter)
+    exit = ismissing(par, :nn_hmode_exit) ? min(FUSE29_HMODE_EXIT, enter) : Float64(par.nn_hmode_exit)
+    pred, is_h, n = fuse29_advance!(tr, nn, t_now, actuators_at; hmode_enter=enter, hmode_exit=exit)
+    actor.nn_prediction = fuse29_prediction(nn, pred, is_h; time=t_now, n_ticks=n)
+    pedestal_nn_record!(aux, :fuse29, nn.actuator_names, String[], nn.head_names, t_now, last_u, Float32[], pred, is_h, n)
+    return actor
 end
 
 """
     pedestal_nn_apply!(actor::ActorPedestal)
 
-When `par.ne_from == :nn_predictor` and an NN ensemble prediction is attached
-to the actor, blend the NN-predicted pedestal temperatures and rotation into
-`cp1d` so that downstream consumers (and `_finalize`'s `dd.summary.local.pedestal`
-writes) reflect them.
+When `par.ne_from == :nn_predictor` and `par.nn_ped_quantities == :all`, blend
+the predicted (fuse29 or fuse_efit) edge temperatures and rotation into `cp1d` on top of
+whatever the underlying pedestal actor produced, so downstream consumers (and
+`_finalize`'s `dd.summary.local.pedestal` writes) reflect them.
 
-- `nn_prediction.te_ped`     (keV)   -> `cp1d.electrons.temperature`
-- `nn_prediction.ti_ped`     (keV)   -> every `cp1d.ion[*].temperature`
-- `nn_prediction.t_rot_ped`  (krad/s) -> every `cp1d.ion[*].rotation_frequency_tor`,
+- `nn_prediction.te_ped`    (keV at rho_ref) -> `cp1d.electrons.temperature`
+- `nn_prediction.ti_ped`    (keV at rho_ref) -> every `cp1d.ion[*].temperature`
+- `nn_prediction.t_rot_ped` (krad/s at rho_ref) -> every `cp1d.ion[*].rotation_frequency_tor`,
    ONLY when `par.rotation_model == :nn_pedestal` (explicit opt-in). The default
-   `:none` is a true no-op — rotation is left untouched, mirroring `ActorFluxMatcher`'s
-   `evolve_rotation == :fixed` semantics. Use `:linear`/`:replay` for the historical
-   rotation BCs, or `:nn_pedestal` to drive the rotation pedestal off the NN.
+   `:none` leaves rotation untouched.
 
-Each NN field is reduced to a scalar pedestal value by averaging over the
-FPE window — the same convention already used for `predictions_physical`
-in [`pedestal_density_tanh`](@ref). NaN-filled fields (e.g. when a bundle
-was not loaded) are skipped silently.
+These heads are profile values at `rho_ref` (0.85) and are valid in every
+regime: in H-mode the profile is given a tanh pedestal and pinned to the NN
+value at `rho_ref`; in L-mode the edge is scaled WPED-style
+(`IMAS.blend_core_edge_Lmode`) to hit the NN value at `rho_ref`, without
+manufacturing a pedestal.
 """
 function pedestal_nn_apply!(actor::ActorPedestal)
     par = actor.par
     nn = actor.nn_prediction
     (par.ne_from == :nn_predictor && nn !== nothing) || return actor
 
+    # When :ne_lh, Te/Ti/rotation come from EPED/WPED; NN used only for ne and L/H.
+    if par.nn_ped_quantities == :ne_lh
+        return actor
+    end
+
+    is_h_mode = !isempty(actor.state) && actor.state[end] == :H_mode
     cp1d = actor.dd.core_profiles.profiles_1d[]
     rho = cp1d.grid.rho_tor_norm
-    rho09 = 0.9
+    rho_ref = nn.rho_ref
     w_ped = IMAS.pedestal_tanh_width_half_maximum(rho, cp1d.electrons.temperature)
 
     # Snapshot Ti/Te ratio *before* we mutate Te so the Ti separatrix boundary
     # stays consistent with the post-ped_actor profiles.
     Ti_over_Te = ti_te_ratio(cp1d, par.T_ratio_pedestal, par.rho_nml, par.rho_ped)
 
-    function _trace_mean(x)
-        v = filter(isfinite, x)
-        return isempty(v) ? NaN : sum(v) / length(v)
+    function _apply_edge(profile::AbstractVector, value_eV::Real, sep::Real)
+        prof = copy(profile)
+        prof[end] = sep
+        if is_h_mode
+            prof = IMAS.blend_core_edge_Hmode(prof, rho, value_eV, w_ped, par.rho_nml, par.rho_ped; method=:scale)
+            return _scale_profile_at(rho, prof, rho_ref, value_eV)
+        else
+            return IMAS.blend_core_edge_Lmode(prof, rho, value_eV, rho_ref)
+        end
     end
 
-    Te_ped_keV = _trace_mean(nn.te_ped)
-    if isfinite(Te_ped_keV)
-        Te_ped_eV = Te_ped_keV * 1e3
-        Te = copy(cp1d.electrons.temperature)
-        Te[end] = par.Te_sep
-        Te = IMAS.blend_core_edge_Hmode(Te, rho, Te_ped_eV, w_ped, par.rho_nml, par.rho_ped; method=:scale)
-        cp1d.electrons.temperature = IMAS.ped_height_at_09(rho, Te, Te_ped_eV)
-        @info "ActorPedestal: nn_predictor Te_ped = $(round(Te_ped_keV; digits=3)) keV"
+    Te_ped_keV = nn.te_ped
+    if isfinite(Te_ped_keV) && Te_ped_keV > 0
+        cp1d.electrons.temperature = _apply_edge(cp1d.electrons.temperature, Te_ped_keV * 1e3, Float64(par.Te_sep))
     end
 
-    Ti_ped_keV = _trace_mean(nn.ti_ped)
-    if isfinite(Ti_ped_keV)
-        Ti_ped_eV = Ti_ped_keV * 1e3
-        Ti_sep = par.Te_sep * Ti_over_Te
+    Ti_ped_keV = nn.ti_ped
+    if isfinite(Ti_ped_keV) && Ti_ped_keV > 0
+        Ti_sep = Float64(par.Te_sep) * Ti_over_Te
         for ion in cp1d.ion
             if !ismissing(ion, :temperature)
-                Ti = copy(ion.temperature)
-                Ti[end] = Ti_sep
-                Ti = IMAS.blend_core_edge_Hmode(Ti, rho, Ti_ped_eV, w_ped, par.rho_nml, par.rho_ped; method=:scale)
-                ion.temperature = IMAS.ped_height_at_09(rho, Ti, Ti_ped_eV)
+                ion.temperature = _apply_edge(ion.temperature, Ti_ped_keV * 1e3, Ti_sep)
             end
         end
-        @info "ActorPedestal: nn_predictor Ti_ped = $(round(Ti_ped_keV; digits=3)) keV"
     end
 
     # rotation_frequency_tor can be negative, so we cannot use blend_core_edge_Hmode
     # (which uses log internally — see the :replay rotation branch in _step).
-    # Use a simple scale-to-target at rho=0.9, falling back to a constant offset
-    # if the existing trace passes through zero at the pedestal foot.
-    # We also refresh cp1d.rotation_frequency_tor_sonic so FINN's
+    # Use a simple scale-to-target at rho_ref, falling back to a constant offset
+    # if the existing trace passes through zero there. We also refresh
+    # cp1d.rotation_frequency_tor_sonic so FINN's
     # `profile_from_rotation_shear_transport` sees the NN pedestal value as BC.
-    T_rot_krads = _trace_mean(nn.t_rot_ped)
+    T_rot_krads = nn.t_rot_ped
     if isfinite(T_rot_krads) && par.rotation_model == :nn_pedestal
         ω_ped = T_rot_krads * 1e3
         any_ion_rot = false
         for ion in cp1d.ion
             if !ismissing(ion, :rotation_frequency_tor)
                 ω = copy(ion.rotation_frequency_tor)
-                ω_at_09 = IMAS.interp1d(rho, ω).(rho09)
-                ω = iszero(ω_at_09) ? ω .+ ω_ped : ω .* (ω_ped / ω_at_09)
+                ω_at_ref = IMAS.interp1d(rho, ω).(rho_ref)
+                ω = iszero(ω_at_ref) ? ω .+ ω_ped : ω .* (ω_ped / ω_at_ref)
                 ion.rotation_frequency_tor = ω
                 any_ion_rot = true
             end
@@ -683,7 +1122,7 @@ function pedestal_nn_apply!(actor::ActorPedestal)
         if any_ion_rot
             IMAS.ωtor2sonic!(cp1d)
         end
-        @info "ActorPedestal: nn_predictor T_rot_ped = $(round(T_rot_krads; digits=3)) krad/s"
+        @info "ActorPedestal: nn_predictor T_rot(ρ=$(rho_ref)) = $(round(IMAS.force_float64(T_rot_krads); digits=3)) krad/s"
     end
 
     return actor
@@ -710,11 +1149,15 @@ function run_selected_pedestal_model(actor::ActorPedestal; density_factor::Float
         # Here we convert the desirred pulse_schedule ne_line to ne_ped
         @assert par.ne_from in (:pulse_schedule, :nn_predictor) ":ne_line density_match requires ne_from ∈ (:pulse_schedule, :nn_predictor)"
 
-        # run pedestal model on scaled density
-        par.ne_from = :core_profiles
-        pedestal_density_tanh(dd, par; density_factor=1.0, zeff_factor, nn_prediction=actor.nn_prediction)
+        # save original ne_from so we can restore it (not hardcode :pulse_schedule)
+        original_ne_from = par.ne_from
 
         try
+            # run pedestal model on scaled density
+            # (inside the `try`, so that `ne_from` is restored also when the density pedestal throws)
+            par.ne_from = :core_profiles
+            pedestal_density_tanh(dd, par; density_factor=1.0, zeff_factor, nn_prediction=actor.nn_prediction)
+
             # scale thermal densities to match desired line average (and temperatures accordingly, in case they matter)
             # we can do this because EPED and WPED only operate on temperature profiles
             nel_wanted = IMAS.ne_line(dd.pulse_schedule) * density_factor
@@ -739,7 +1182,7 @@ function run_selected_pedestal_model(actor::ActorPedestal; density_factor::Float
             finalize(step(actor.ped_actor))
 
         finally
-            par.ne_from = :pulse_schedule
+            par.ne_from = original_ne_from
         end
 
     else

@@ -32,6 +32,7 @@ const deg = pi / 180 # convert degrees to radians
 #  UTILS  #
 #= ===== =#
 include("utils_begin.jl")
+include("ad.jl")
 
 #= =================== =#
 #  ABSTRACT PARAMETERS  #
@@ -41,6 +42,7 @@ include("parameters.jl")
 #= ===== =#
 #  CASES  #
 #= ===== =#
+include("bad_time_slices.jl")
 include(joinpath("cases", "_toksys.jl"))
 include(joinpath("cases", "_cases.jl"))
 
@@ -106,6 +108,7 @@ include(joinpath("actors", "nuclear", "neutronics_actor.jl"))
 include(joinpath("actors", "control", "ip_control.jl"))
 
 include(joinpath("actors", "current", "qed_actor.jl"))
+include(joinpath("actors", "current", "qed_sawtooth_crash.jl"))
 include(joinpath("actors", "current", "steadycurrent_actor.jl"))
 include(joinpath("actors", "current", "current_actor.jl"))
 
@@ -132,11 +135,15 @@ include(joinpath("actors", "pedestal", "analytic_pedestal_actor.jl"))
 include(joinpath("actors", "pedestal", "EPED_actor.jl"))
 include(joinpath("actors", "pedestal", "WPED_actor.jl"))
 include(joinpath("actors", "pedestal", "nn_predictor.jl"))
+include(joinpath("actors", "pedestal", "nn_predictor_graph.jl"))
+include(joinpath("actors", "pedestal", "nn_predictor_efit.jl"))
 include(joinpath("actors", "pedestal", "pedestal_actor.jl"))
+include(joinpath("actors", "pedestal", "nn_predictor_efit_inputs.jl"))
 
 include(joinpath("actors", "divertors", "divertors_actor.jl"))
 
 include(joinpath("actors", "transport", "neoclassical_actor.jl"))
+include(joinpath("actors", "transport", "tearing_mode_transport_actor.jl"))
 include(joinpath("actors", "transport", "analytic_turbulence_actor.jl"))
 include(joinpath("actors", "transport", "tglf_actor.jl"))
 include(joinpath("actors", "transport", "tglfep_actor.jl"))
@@ -147,12 +154,14 @@ include(joinpath("actors", "transport", "flux_matcher_actor.jl"))
 include(joinpath("actors", "transport", "mode_id_actor.jl"))
 include(joinpath("actors", "transport", "finn_actor.jl"))
 include(joinpath("actors", "transport", "eped_profiles_actor.jl"))
+include(joinpath("actors", "transport", "beta_match_actor.jl"))
 include(joinpath("actors", "transport", "core_transport_actor.jl"))
 
 include(joinpath("actors", "stability", "limits_actor.jl"))
 include(joinpath("actors", "stability", "limit_models.jl"))
 include(joinpath("actors", "stability", "troyon_actor.jl"))
 include(joinpath("actors", "stability", "vertical_actor.jl"))
+include(joinpath("actors", "stability", "locking_actor.jl"))
 include(joinpath("actors", "stability", "mars_actor.jl"))
 
 include(joinpath("actors", "balance_plant", "thermal_plant_actor.jl"))
