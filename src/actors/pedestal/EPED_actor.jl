@@ -190,6 +190,8 @@ function __finalize(actor::Union{ActorEPED,ActorAnalyticPedestal})
 
     # sets the pedestal-top temperatures by blending the original profiles
     function apply_pedestal!(t_e::Real, t_i_average::Real)
+        # NOTE: the bisection below works on value parts, while the profiles may carry derivatives
+        t_e, t_i_average = convert(eltype(dd), t_e), convert(eltype(dd), t_i_average)
         restore_temperatures!(cp1d, original_temperatures)
         # Change the last point of the temperatures profiles since
         # The rest of the profile will be taken care by the blend_core_edge_Hmode() function
@@ -230,12 +232,26 @@ function __finalize(actor::Union{ActorEPED,ActorAnalyticPedestal})
                 # NOTE: at the lower end of the bracket Ti is flat in the pedestal and χi_neo=0 is used (silently)
                 pedestal_temperatures(pedestal_ti_split(dd, par, position, Ti_over_Te; warn=false), p_ped, ne_ped, ni_ped).Ti_ped - T
             end
-            sol = solve_pedestal_ti(residual, split.Ti_sep, T_hi)
+            T_lo = split.Ti_sep
+            atol = min(0.5, IMAS.pedestal_search_tolerance.brent[] * IMAS.force_float64(T_hi))
+            sol = solve_pedestal_ti(residual, T_lo, T_hi; atol)
             if !sol.converged
-                @warn "Ti_ped_model=:fingerprint: bisection on Ti_ped ∈ [$(round(split.Ti_sep)), $(round(T_hi))] eV did not converge, Ti_ped=$(round(sol.T)) eV"
+                @warn "Ti_ped_model=:fingerprint: bisection on Ti_ped ∈ [$(round(IMAS.force_float64(T_lo))), $(round(IMAS.force_float64(T_hi)))] eV did not converge, Ti_ped=$(round(sol.T)) eV"
+            end
+            Ti_ped = sol.T
+            if eltype(dd) <: ForwardDiff.Dual
+                # the bisection ran on value parts: the derivatives of the root of residual(T) = 0
+                # follow from the implicit function theorem (an end of the bracket keeps its own derivatives)
+                if sol.converged
+                    Ti_ped = IMAS.implicit_solution(u -> [residual(u[1])], [sol.T], eltype(dd))[1]
+                elseif sol.T == IMAS.force_float64(T_lo)
+                    Ti_ped = T_lo
+                elseif sol.T == IMAS.force_float64(T_hi)
+                    Ti_ped = T_hi
+                end
             end
             # final split evaluated on the profiles at the solution
-            apply_pedestal!((p_ped / IMAS.mks.e - ni_ped * sol.T) / ne_ped, sol.T)
+            apply_pedestal!((p_ped / IMAS.mks.e - ni_ped * Ti_ped) / ne_ped, Ti_ped)
             IMAS.collisional_exchange_source!(dd)
             split = pedestal_ti_split(dd, par, position, Ti_over_Te)
             temperatures = pedestal_temperatures(split, p_ped, ne_ped, ni_ped)
