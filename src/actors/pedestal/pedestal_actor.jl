@@ -1124,7 +1124,7 @@ function pedestal_nn_apply!(actor::ActorPedestal)
 
     Ti_ped_keV = nn.ti_ped
     if isfinite(Ti_ped_keV) && Ti_ped_keV > 0
-        Ti_sep = Float64(separatrix_ti(par, Ti_over_Te))
+        Ti_sep = separatrix_ti(par, Ti_over_Te)
         for ion in cp1d.ion
             if !ismissing(ion, :temperature)
                 ion.temperature = _apply_edge(ion.temperature, Ti_ped_keV * 1e3, Ti_sep)

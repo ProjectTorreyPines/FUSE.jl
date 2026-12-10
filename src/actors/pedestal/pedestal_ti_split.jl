@@ -48,8 +48,8 @@ Returns a NamedTuple to be used with `pedestal_temperatures` (pressure closure) 
 """
 function pedestal_ti_split(dd::IMAS.DD, par, rho_top::Real, Ti_over_Te::Real; warn::Bool=true)
     model = par.Ti_ped_model
-    Te_sep = Float64(par.Te_sep)
-    Ti_sep = Float64(separatrix_ti(par, Ti_over_Te))
+    Te_sep = par.Te_sep
+    Ti_sep = separatrix_ti(par, Ti_over_Te)
 
     f = NaN
     chi_i_neo = 0.0
@@ -100,7 +100,7 @@ function pedestal_ti_split(dd::IMAS.DD, par, rho_top::Real, Ti_over_Te::Real; wa
         end
     end
 
-    return (; model, Te_sep, Ti_sep, Ti_over_Te=Float64(Ti_over_Te), rho_top=Float64(rho_top), f, chi_i_neo, ae, ai, Qe, Qi, De, De_over_chi_e_expected)
+    return (; model, Te_sep, Ti_sep, Ti_over_Te, rho_top, f, chi_i_neo, ae, ai, Qe, Qi, De, De_over_chi_e_expected)
 end
 
 """
@@ -241,7 +241,7 @@ end
 Merges the split inputs with the resulting pedestal temperatures, the inferred De/χe (fingerprint consistency check),
 and the trial Ti_ped of each evaluation of the self-consistent exchange/χi_neo solve (EPED-like models with `Ti_ped_model=:fingerprint`)
 """
-function pedestal_ti_split_result(split::NamedTuple, temperatures::NamedTuple, Ti_ped_history::Vector{Float64}=[Float64(temperatures.Ti_ped)])
+function pedestal_ti_split_result(split::NamedTuple, temperatures::NamedTuple, Ti_ped_history::Vector{Float64}=[IMAS.force_float64(temperatures.Ti_ped)])
     De_over_chi_e = split.De / temperatures.chi_e
     return merge(split, temperatures, (; De_over_chi_e, Ti_ped_history=copy(Ti_ped_history)))
 end
@@ -256,7 +256,7 @@ Returns `(T, converged, history)`, with `history` the trial T of each evaluation
 function solve_pedestal_ti(residual::Function, T_lo::Real, T_hi::Real; atol::Real=0.5, maxiter::Int=60)
     history = Float64[]
     r(T) = (push!(history, T); residual(T))
-    a, b = Float64(T_lo), Float64(T_hi)
+    a, b = IMAS.force_float64(T_lo), IMAS.force_float64(T_hi)
     ra, rb = r(a), r(b)
     if ra == 0.0
         return (T=a, converged=true, history)
