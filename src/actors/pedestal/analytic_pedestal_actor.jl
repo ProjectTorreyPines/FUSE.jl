@@ -8,7 +8,19 @@ import EPEDNN
     rho_ped::Entry{T} = Entry{T}("-", "Defines rho at which the pedestal region starts") # rho_nml < rho_ped
     T_ratio_pedestal::Entry{T} =
         Entry{T}("-", "Ratio of ion to electron temperatures (or rho at which to sample for that ratio, if negative; or rho_nml-(rho_ped-rho_nml) if 0.0)"; default=1.0)
-    Te_sep::Entry{T} = Entry{T}("-", "Separatrix electron temperature"; default=80.0, check=x -> @assert x > 0 "Te_sep must be > 0")
+    Te_sep::Entry{T} = Entry{T}("eV", "Separatrix electron temperature"; default=80.0, check=x -> @assert x > 0 "Te_sep must be > 0")
+    Ti_sep::Entry{T} = Entry{T}("eV", "Separatrix ion temperature (if not set, Ti_sep = Te_sep * Ti/Te from `T_ratio_pedestal`)"; check=x -> @assert x > 0 "Ti_sep must be > 0")
+    Ti_ped_model::Switch{Symbol} = Switch{Symbol}(
+        [:ratio, :increment, :fingerprint],
+        "-",
+        "Split of the pedestal pressure between Te_ped and Ti_ped: `:ratio` Ti_ped = r Te_ped; `:increment` Ti_ped-Ti_sep = r (Te_ped-Te_sep) (r from `T_ratio_pedestal`); " *
+        "`:fingerprint` pedestal power balance with χi = χi_neo + f χe (χi_neo from Chang-Hinton, f from `fingerprint_mode`)";
+        default=:ratio)
+    fingerprint_mode::Switch{Symbol} = Switch{Symbol}(
+        [:MHD, :MTM, :ETG, :ITG_TEM],
+        "-",
+        "Dominant pedestal transport mode for `Ti_ped_model=:fingerprint`, setting the turbulent χi/χe (MHD-like=1, MTM=ETG=0.1, ITG/TEM=2)";
+        default=:MHD)
     ip_from::Switch{Symbol} = switch_get_from(:ip)
     βn_from::Switch{Symbol} = switch_get_from(:βn)
     ne_from::Switch{Symbol} = switch_get_from(:ne_ped)
@@ -27,6 +39,7 @@ mutable struct ActorAnalyticPedestal{D,P} <: SingleAbstractActor{D,P}
     inputs::EPEDNN.InputEPED
     wped::Union{Missing,Real}
     pped::Union{Missing,Real}
+    ti_split::Union{Nothing,NamedTuple} # pedestal Te/Ti split (see `Ti_ped_model`)
 end
 
 """
@@ -58,7 +71,7 @@ end
 function ActorAnalyticPedestal(dd::IMAS.DD, par::FUSEparameters__ActorAnalyticPedestal; kw...)
     logging_actor_init(ActorAnalyticPedestal)
     par = OverrideParameters(par; kw...)
-    return ActorAnalyticPedestal(dd, par, EPEDNN.InputEPED(), missing, missing)
+    return ActorAnalyticPedestal(dd, par, EPEDNN.InputEPED(), missing, missing, nothing)
 end
 
 # Step function
@@ -150,7 +163,8 @@ function _finalize(actor::ActorAnalyticPedestal)
 end
 
 
-function pedestal_poloidal_βn_scaling_from_βn(βn::Float64)
+function pedestal_poloidal_βn_scaling_from_βn(βn::Real)
+    βn = clamp(βn, 1.0, 3.0)
     return 0.015βn + 0.008βn^3
 end
 

@@ -7,7 +7,19 @@
     rho_ped::Entry{T} = Entry{T}("-", "Defines rho at which the pedestal region starts") # rho_nml < rho_ped
     T_ratio_pedestal::Entry{T} =
         Entry{T}("-", "Ratio of ion to electron temperatures (or rho at which to sample for that ratio, if negative; or rho_nml-(rho_ped-rho_nml) if 0.0)"; default=1.0)
-    Te_sep::Entry{T} = Entry{T}("-", "Separatrix electron temperature"; default=80.0, check=x -> @assert x > 0 "Te_sep must be > 0")
+    Te_sep::Entry{T} = Entry{T}("eV", "Separatrix electron temperature"; default=80.0, check=x -> @assert x > 0 "Te_sep must be > 0")
+    Ti_sep::Entry{T} = Entry{T}("eV", "Separatrix ion temperature (if not set, Ti_sep = Te_sep * Ti/Te from `T_ratio_pedestal`)"; check=x -> @assert x > 0 "Ti_sep must be > 0")
+    Ti_ped_model::Switch{Symbol} = Switch{Symbol}(
+        [:ratio, :increment, :fingerprint],
+        "-",
+        "Split of the pedestal pressure between Te_ped and Ti_ped: `:ratio` Ti_ped = r Te_ped; `:increment` Ti_ped-Ti_sep = r (Te_ped-Te_sep) (r from `T_ratio_pedestal`); " *
+        "`:fingerprint` pedestal power balance with χi = χi_neo + f χe (χi_neo from Chang-Hinton, f from `fingerprint_mode`)";
+        default=:ratio)
+    fingerprint_mode::Switch{Symbol} = Switch{Symbol}(
+        [:MHD, :MTM, :ETG, :ITG_TEM],
+        "-",
+        "Dominant pedestal transport mode for `Ti_ped_model=:fingerprint`, setting the turbulent χi/χe (MHD-like=1, MTM=ETG=0.1, ITG/TEM=2)";
+        default=:MHD)
     ip_from::Switch{Symbol} = switch_get_from(:ip)
     βn_from::Switch{Symbol} = switch_get_from(:βn)
     ne_from::Switch{Symbol} = switch_get_from(:ne_ped)
@@ -28,6 +40,7 @@ mutable struct ActorWPED{D,P} <: SingleAbstractActor{D,P}
     dd::IMAS.DD{D}
     par::OverrideParameters{P,FUSEparameters__ActorWPED{P}}
     optimization_guesses::OptimizationWPED
+    ti_split::Union{Nothing,NamedTuple} # pedestal Te/Ti split (see `Ti_ped_model`)
 end
 
 """
@@ -56,7 +69,7 @@ end
 function ActorWPED(dd::IMAS.DD, par::FUSEparameters__ActorWPED; kw...)
     logging_actor_init(ActorWPED)
     par = OverrideParameters(par; kw...)
-    return ActorWPED(dd, par, OptimizationWPED(0.0, 0.0, 3e3))
+    return ActorWPED(dd, par, OptimizationWPED(0.0, 0.0, 3e3), nothing)
 end
 
 """
@@ -95,20 +108,25 @@ function _step(actor::ActorWPED{D,P}) where {D<:Real,P<:Real}
     cp1d.electrons.temperature[end] = par.Te_sep
     for ion in cp1d.ion
         if !ismissing(ion, :temperature)
-            ion.temperature[end] = cp1d.electrons.temperature[end] * Ti_over_Te
+            ion.temperature[end] = separatrix_ti(par, Ti_over_Te)
         end
     end
+
+    # how Ti at the pedestal top follows from Te at the pedestal top
+    split = pedestal_ti_split(dd, par, par.rho_ped, Ti_over_Te)
 
     Te_orig = cp1d.electrons.temperature
     Ti_orig = cp1d.t_i_average
     res_value_bound = Optim.optimize(
-        value_bound -> IMAS.force_float64(cost_WPED_ztarget_pedratio(cp1d, Te_orig, Ti_orig, value_bound, ped_to_core_fraction, par.rho_ped, Ti_over_Te)),
+        value_bound -> IMAS.force_float64(cost_WPED_ztarget_pedratio(cp1d, Te_orig, Ti_orig, value_bound, ped_to_core_fraction, par.rho_ped, split)),
         1.0,
         IMAS.force_float64(cp1d.electrons.temperature[1]),
         Optim.Brent();
         rel_tol=IMAS.pedestal_search_tolerance.brent[])
 
-    _, α_Te, α_Ti = wped_apply!(cp1d, res_value_bound.minimizer, ped_to_core_fraction, par.rho_ped, Ti_over_Te)
+    _, α_Te, α_Ti = wped_apply!(cp1d, res_value_bound.minimizer, ped_to_core_fraction, par.rho_ped, split)
+    Te_ped = res_value_bound.minimizer
+    actor.ti_split = pedestal_ti_split_result(split, merge((; Te_ped), pedestal_ti(split, Te_ped)))
 
     if D <: ForwardDiff.Dual
         # The searches above ran on value parts. The boundary value and the two exponents solve three
@@ -117,9 +135,9 @@ function _step(actor::ActorWPED{D,P}) where {D<:Real,P<:Real}
         # (ordered so that each condition is the one that determines the unknown at the same position: when a search
         #  ends without meeting its condition, typically an exponent on a plateau of the mismatch, that unknown is held fixed)
         ustar = Float64[α_Te, α_Ti, res_value_bound.minimizer]
-        G = u -> wped_residuals!(cp1d, Te_orig, Ti_orig, u[3], u[1], u[2], ped_to_core_fraction, par.rho_ped, Ti_over_Te)
+        G = u -> wped_residuals!(cp1d, Te_orig, Ti_orig, u[3], u[1], u[2], ped_to_core_fraction, par.rho_ped, split)
         u = IMAS.implicit_solution(G, ustar, D; atol=1E-2)
-        wped_residuals!(cp1d, Te_orig, Ti_orig, u[3], u[1], u[2], ped_to_core_fraction, par.rho_ped, Ti_over_Te)
+        wped_residuals!(cp1d, Te_orig, Ti_orig, u[3], u[1], u[2], ped_to_core_fraction, par.rho_ped, split)
     end
 
     if par.do_plot
@@ -137,7 +155,7 @@ function cost_WPED_ztarget_pedratio(
     value_bound::Real,
     ped_to_core_fraction::Real,
     rho_ped::Real,
-    Ti_over_Te::Real) where {T<:Real}
+    split::NamedTuple) where {T<:Real}
 
     # restore original profiles
     cp1d.electrons.temperature = deepcopy(Te_orig)
@@ -147,7 +165,7 @@ function cost_WPED_ztarget_pedratio(
         end
     end
 
-    cost = cost_WPED_ztarget_pedratio!(cp1d, value_bound, ped_to_core_fraction, rho_ped, Ti_over_Te)
+    cost = cost_WPED_ztarget_pedratio!(cp1d, value_bound, ped_to_core_fraction, rho_ped, split)
 
     return cost
 end
@@ -157,13 +175,13 @@ function cost_WPED_ztarget_pedratio!(
     value_bound::Real,
     ped_to_core_fraction::Real,
     rho_ped::Real,
-    Ti_over_Te::Real)
+    split::NamedTuple)
 
-    return wped_apply!(cp1d, value_bound, ped_to_core_fraction, rho_ped, Ti_over_Te)[1]
+    return wped_apply!(cp1d, value_bound, ped_to_core_fraction, rho_ped, split)[1]
 end
 
 """
-    wped_apply!(cp1d, value_bound, ped_to_core_fraction, rho_ped, Ti_over_Te)
+    wped_apply!(cp1d, value_bound, ped_to_core_fraction, rho_ped, split)
 
 Sets the temperature profiles for a given pedestal boundary value, finding the exponents of the edge
 profiles that keep the inverse scale lengths continuous at the pedestal boundary.
@@ -175,13 +193,14 @@ function wped_apply!(
     value_bound::Real,
     ped_to_core_fraction::Real,
     rho_ped::Real,
-    Ti_over_Te::Real)
+    split::NamedTuple)
 
     res_α_Te = Optim.optimize(α -> IMAS.force_float64(cost_WPED_α_Te!(cp1d, α, value_bound, rho_ped)), -500, 500, Optim.Brent(); rel_tol=IMAS.pedestal_search_tolerance.brent[])
     cost_WPED_α_Te!(cp1d, res_α_Te.minimizer, value_bound, rho_ped)
 
-    res_α_Ti = Optim.optimize(α -> IMAS.force_float64(cost_WPED_α_Ti!(cp1d, α, value_bound * Ti_over_Te, rho_ped)), -500, 500, Optim.Brent(); rel_tol=IMAS.pedestal_search_tolerance.brent[])
-    cost_WPED_α_Ti!(cp1d, res_α_Ti.minimizer, value_bound * Ti_over_Te, rho_ped)
+    Ti_bound = pedestal_ti(split, value_bound).Ti_ped
+    res_α_Ti = Optim.optimize(α -> IMAS.force_float64(cost_WPED_α_Ti!(cp1d, α, Ti_bound, rho_ped)), -500, 500, Optim.Brent(); rel_tol=IMAS.pedestal_search_tolerance.brent[])
+    cost_WPED_α_Ti!(cp1d, res_α_Ti.minimizer, Ti_bound, rho_ped)
 
     rho09 = 0.9
     core, edge = IMAS.core_edge_energy(cp1d, rho09)
@@ -192,7 +211,7 @@ function wped_apply!(
 end
 
 """
-    wped_residuals!(cp1d, Te_orig, Ti_orig, value_bound, α_Te, α_Ti, ped_to_core_fraction, rho_ped, Ti_over_Te)
+    wped_residuals!(cp1d, Te_orig, Ti_orig, value_bound, α_Te, α_Ti, ped_to_core_fraction, rho_ped, split)
 
 Sets the temperature profiles from the original ones for given pedestal boundary value and exponents,
 and returns the three conditions that the WPED solution satisfies: the signed mismatch of the inverse
@@ -207,14 +226,14 @@ function wped_residuals!(
     α_Ti::Real,
     ped_to_core_fraction::Real,
     rho_ped::Real,
-    Ti_over_Te::Real) where {T<:Real}
+    split::NamedTuple) where {T<:Real}
 
     rho = cp1d.grid.rho_tor_norm
     Te = deepcopy(Te_orig)
     h_Te = IMAS.residual_WPED_α!(rho, Te, α_Te, value_bound, rho_ped)
     cp1d.electrons.temperature = Te
     Ti = deepcopy(Ti_orig)
-    h_Ti = IMAS.residual_WPED_α!(rho, Ti, α_Ti, value_bound * Ti_over_Te, rho_ped)
+    h_Ti = IMAS.residual_WPED_α!(rho, Ti, α_Ti, pedestal_ti(split, value_bound).Ti_ped, rho_ped)
     for ion in cp1d.ion
         if !ismissing(ion, :temperature)
             ion.temperature = Ti

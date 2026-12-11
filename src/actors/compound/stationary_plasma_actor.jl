@@ -4,6 +4,10 @@
 @actor_parameters_struct ActorStationaryPlasma{T} begin
     max_iterations::Entry{Int} = Entry{Int}("-", "max number of transport-equilibrium iterations"; default=5)
     convergence_error::Entry{T} = Entry{T}("-", "Convergence error threshold (relative change in current and pressure profiles)"; default=5E-2)
+    couple_sol::Entry{Bool} = Entry{Bool}(
+        "-",
+        "Run ActorSOL at each iteration and use its separatrix Te (and Ti) as the pedestal boundary condition, through ActorSOLPedestal (see `act.ActorSOLPedestal` for relaxation and iterations)";
+        default=false)
     #== display and debugging parameters ==#
     do_plot::Entry{Bool} = act_common_parameters(; do_plot=false)
     verbose::Entry{Bool} = act_common_parameters(; verbose=false)
@@ -19,6 +23,7 @@ mutable struct ActorStationaryPlasma{D,P} <: CompoundAbstractActor{D,P}
     actor_jt::ActorCurrent{D,P}
     actor_eq::ActorEquilibrium{D,P}
     actor_saw::ActorSawteethSource{D,P}
+    actor_solped::Union{Nothing,ActorSOLPedestal{D,P}}
     ad_info::Dict{Symbol,Any} # diagnostics of the derivative iteration (only filled for Dual element types)
 end
 
@@ -56,6 +61,12 @@ Actors coordinated:
 - **ActorCoreTransport**: Core transport flux calculations
 - **ActorSawteethSource**: Sawtooth crash mixing and q-profile flattening
 - **ActorEquilibrium**: MHD equilibrium solution with updated profiles
+- **ActorSOLPedestal** (only if `couple_sol=true`, in place of ActorPedestal): runs a SOL model (ActorSOL,
+  e.g. `:solwidth` or `:box`) after the sources and uses its separatrix Te (and Ti, if the SOL model solves for it)
+  as the pedestal boundary condition, iterating SOL and pedestal within each pass if `ActorSOLPedestal.max_iterations > 1`.
+  On the first pass Te_sep takes the SOL value, then it is under-relaxed by `ActorSOLPedestal.relaxation`.
+  The relative change of `Te_sep` (and `Ti_sep`) over the pass and the remaining gap to the SOL values
+  are included in the convergence error.
 
 !!! note
 
@@ -109,7 +120,14 @@ function ActorStationaryPlasma(dd::IMAS.DD, par::FUSEparameters__ActorStationary
 
     actor_saw = ActorSawteethSource(dd, act.ActorSawteethSource)
 
-    return ActorStationaryPlasma(dd, par, act, actor_tr, actor_ped, actor_src, actor_jt, actor_eq, actor_saw, Dict{Symbol,Any}())
+    if par.couple_sol
+        @assert actor_ped isa ActorPedestal "ActorStationaryPlasma: couple_sol=true requires ActorPedestal"
+        actor_solped = ActorSOLPedestal(dd, act.ActorSOLPedestal, act, actor_ped)
+    else
+        actor_solped = nothing
+    end
+
+    return ActorStationaryPlasma(dd, par, act, actor_tr, actor_ped, actor_src, actor_jt, actor_eq, actor_saw, actor_solped, Dict{Symbol,Any}())
 end
 
 function _step(actor::ActorStationaryPlasma)
@@ -166,7 +184,7 @@ function _step(actor::ActorStationaryPlasma)
             j_tor_before = cp1d.j_tor
             pressure_before = cp1d.pressure
 
-            stationary_pass!(actor, prog, total_error)
+            error_te_sep = stationary_pass!(actor, prog, total_error)
 
             # evaluate change in current and pressure profiles after the update
             j_tor = cp1d.j_tor
@@ -178,7 +196,7 @@ function _step(actor::ActorStationaryPlasma)
             p2 = (k, x) -> pressure_before[k]^2
             error_pressure = trapz(cp1d.grid.volume, dp2) / trapz(cp1d.grid.volume, p2)
             # the convergence history and every decision based on it use value parts only
-            push!(total_error, IMAS.force_float64(sqrt(error_jtor + error_pressure) / 2.0))
+            push!(total_error, IMAS.force_float64(sqrt(error_jtor + error_pressure + error_te_sep) / 2.0))
 
             if par.do_plot
                 plot!(pe, dd.equilibrium; label="", coordinate=:rho_tor_norm)
@@ -195,6 +213,11 @@ function _step(actor::ActorStationaryPlasma)
                 @printf(" ρ_ped = %.4f\n", @ddtime(dd.summary.local.pedestal.position.rho_tor_norm))
                 @printf(" ϵ jtor = %.4f\n", error_jtor)
                 @printf(" ϵ pres = %.4f\n", error_pressure)
+                if actor.actor_solped !== nothing
+                    @printf("Te_sep = %.1f eV\n", actor.actor_ped.par.Te_sep)
+                    solves_separatrix_ti(actor.actor_solped.actor_sol.SOL_actor) && @printf("Ti_sep = %.1f eV\n", actor.actor_ped.par.Ti_sep)
+                    @printf("ϵ Tsep = %.4f\n", error_te_sep)
+                end
                 @info("Iteration = $(length(total_error)) , convergence error = $(round(total_error[end],digits = 5)), threshold = $(par.convergence_error)")
             end
 
@@ -244,10 +267,13 @@ end
 """
     stationary_pass!(actor::ActorStationaryPlasma, prog, total_error::Vector{Float64})
 
-One pass of the stationary loop: sources, pedestal, transport, current, sawteeth, equilibrium
+One pass of the stationary loop: sources, pedestal (SOL + pedestal if `couple_sol`), transport, current, sawteeth, equilibrium
+
+Returns the squared relative change of the separatrix temperature(s) set by the SOL coupling (0.0 if not coupled)
 """
 function stationary_pass!(actor::ActorStationaryPlasma, prog, total_error::Vector{Float64})
     dd = actor.dd
+    par = actor.par
 
     # core_profiles, core_sources, core_transport grids from latest equilibrium
     latest_equilibrium_grids!(dd)
@@ -256,9 +282,20 @@ function stationary_pass!(actor::ActorStationaryPlasma, prog, total_error::Vecto
     ProgressMeter.next!(prog; showvalues=progress_ActorStationaryPlasma(total_error, actor, actor.actor_src))
     finalize(step(actor.actor_src))
 
-    # run pedestal actor
-    ProgressMeter.next!(prog; showvalues=progress_ActorStationaryPlasma(total_error, actor, actor.actor_ped))
-    finalize(step(actor.actor_ped))
+    error_te_sep = 0.0
+    if actor.actor_solped === nothing
+        # run pedestal actor
+        ProgressMeter.next!(prog; showvalues=progress_ActorStationaryPlasma(total_error, actor, actor.actor_ped))
+        finalize(step(actor.actor_ped))
+    else
+        # run SOL and pedestal actors, using the SOL separatrix Te (and Ti) as pedestal boundary condition
+        # (on the first pass Te_sep jumps to the SOL value, the first pass is not part of the convergence error)
+        ProgressMeter.next!(prog; showvalues=progress_ActorStationaryPlasma(total_error, actor, actor.actor_solped))
+        finalize(step(actor.actor_solped; first_update=isempty(total_error)))
+        if !isempty(total_error)
+            error_te_sep = separatrix_change(actor.actor_solped)
+        end
+    end
 
     # run transport actor
     ProgressMeter.next!(prog; showvalues=progress_ActorStationaryPlasma(total_error, actor, actor.actor_tr))
@@ -276,7 +313,7 @@ function stationary_pass!(actor::ActorStationaryPlasma, prog, total_error::Vecto
     ProgressMeter.next!(prog; showvalues=progress_ActorStationaryPlasma(total_error, actor, actor.actor_eq))
     finalize(step(actor.actor_eq))
 
-    return actor
+    return error_te_sep
 end
 
 """

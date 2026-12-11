@@ -272,6 +272,103 @@ end
     end
 end
 
+@testset "ActorSOLWidth power fraction" begin
+    # both channels positive and within bounds: unchanged
+    @test FUSE.solwidth_power_fraction(3.0e6, 1.0e6, 0.05) == (0.75, 0.75)
+    # net ion power < 0 (exchange to the electrons): ions keep the minimum fraction
+    Pfrac, Pfrac_raw = FUSE.solwidth_power_fraction(2.23e6, -0.25e6, 0.05)
+    @test Pfrac ≈ 0.95
+    @test Pfrac_raw ≈ 2.23 / 1.98
+    # net electron power < 0
+    @test FUSE.solwidth_power_fraction(-0.1e6, 1.0e6, 0.05)[1] ≈ 0.05
+    # small but positive ion power is floored too
+    @test FUSE.solwidth_power_fraction(0.99e6, 0.01e6, 0.05)[1] ≈ 0.95
+    # no net power across the separatrix
+    Pfrac, Pfrac_raw = FUSE.solwidth_power_fraction(-1.0e6, -1.0e6, 0.05)
+    @test Pfrac ≈ 0.5
+    @test isnan(Pfrac_raw)
+end
+
+@testset "SOL-pedestal separatrix coupling" begin
+    ini, act = FUSE.case_parameters(:D3D, :default)
+    dd = FUSE.init(ini, act)
+    rho_nml, rho_ped = act.ActorFluxMatcher.rho_transport[end-1:end]
+    actor_ped = FUSE.ActorPedestal(dd, act.ActorPedestal, act; ip_from=:core_profiles, βn_from=:core_profiles, ne_from=:pulse_schedule, zeff_from=:pulse_schedule, rho_nml, rho_ped)
+
+    # SOL model output: separatrix point of edge_profiles
+    ep1d = resize!(dd.edge_profiles.profiles_1d)
+    ep1d.grid.rho_pol_norm = [1.0]
+    ep1d.electrons.density = [1e19]
+    ep1d.electrons.temperature = [120.0]
+    ep1d.t_i_average = [200.0]
+
+    # full update, then under-relaxed update
+    actor_ped.par.Te_sep = 80.0
+    sep = FUSE.couple_separatrix!(actor_ped, dd)
+    @test sep.Te_sep ≈ 120.0
+    @test ismissing(sep.Ti_sep) # Ti_sep is not coupled by default
+    ep1d.electrons.temperature[1] = 100.0
+    @test FUSE.couple_separatrix!(actor_ped, dd; relaxation=0.5).Te_sep ≈ 110.0
+    @test actor_ped.par.Te_sep ≈ 110.0
+    # Ti_sep: first coupling starts from Te_sep * Ti/Te, then it is under-relaxed (SOL Te held at the current Te_sep)
+    ep1d.electrons.temperature[1] = 110.0
+    par = actor_ped.par
+    Ti_sep0 = 110.0 * FUSE.ti_te_ratio(dd.core_profiles.profiles_1d[], par.T_ratio_pedestal, par.rho_nml, par.rho_ped)
+    sep = FUSE.couple_separatrix!(actor_ped, dd; relaxation=1.0, relaxation_ti=0.5, couple_ti=true)
+    @test sep.Ti_sep ≈ Ti_sep0 + 0.5 * (200.0 - Ti_sep0)
+    @test sep.Te_sep ≈ 110.0
+    ep1d.t_i_average[1] = 160.0
+    Ti_sep1 = sep.Ti_sep + 0.5 * (160.0 - sep.Ti_sep)
+    @test FUSE.couple_separatrix!(actor_ped, dd; relaxation=0.5, couple_ti=true).Ti_sep ≈ Ti_sep1
+    @test_throws AssertionError FUSE.couple_separatrix!(actor_ped, dd; relaxation=0.0)
+    @test_throws AssertionError FUSE.couple_separatrix!(actor_ped, dd; relaxation_ti=0.0, couple_ti=true)
+    # with relaxation_ti=1 a Ti_sep that was not set takes the SOL value
+    actor_ped.par.Ti_sep = missing
+    @test FUSE.couple_separatrix!(actor_ped, dd; couple_ti=true).Ti_sep ≈ 160.0
+    actor_ped.par.Ti_sep = Ti_sep1
+
+    # relative gap to the SOL separatrix temperatures (SOL Te=110, Ti=160)
+    @test FUSE.separatrix_residual(actor_ped, dd) ≈ 0.0
+    @test FUSE.separatrix_residual(actor_ped, dd; couple_ti=true) ≈ abs(160.0 - Ti_sep1) / Ti_sep1
+    ep1d.electrons.temperature[1] = 121.0
+    @test FUSE.separatrix_residual(actor_ped, dd) ≈ 0.1
+    ep1d.electrons.temperature[1] = 110.0
+
+    # Te_sep changed after construction must reach the sub-pedestal actors at the next step
+    FUSE.sync_separatrix!(actor_ped)
+    for sub_actor in (actor_ped.eped_actor, actor_ped.wped_actor, actor_ped.analytic_actor)
+        @test sub_actor.par.Te_sep ≈ 110.0
+        @test sub_actor.par.Ti_sep ≈ Ti_sep1
+    end
+    FUSE.finalize(FUSE.step(actor_ped))
+    cp1d = dd.core_profiles.profiles_1d[]
+    @test cp1d.electrons.temperature[end] ≈ 110.0 rtol = 0.2
+    @test cp1d.t_i_average[end] ≈ Ti_sep1 rtol = 0.2
+    @test FUSE.separatrix_ti(actor_ped.par, 1.0) ≈ Ti_sep1
+    actor_ped.par.Ti_sep = missing
+    @test FUSE.separatrix_ti(actor_ped.par, 1.5) ≈ 1.5 * 110.0
+
+    # ActorSOLPedestal: first update takes the SOL Te_sep, then the iterations stop once the gap is closed
+    act.ActorSOL.model = :box
+    actor_solped = FUSE.ActorSOLPedestal(dd, act.ActorSOLPedestal, act, actor_ped; max_iterations=10, relaxation=0.5)
+    @test actor_solped.actor_ped === actor_ped
+    actor_ped.par.Te_sep = 80.0
+    FUSE.finalize(FUSE.step(actor_solped; first_update=true))
+    Te_sep_sol = dd.edge_profiles.profiles_1d[].electrons.temperature[1]
+    @test actor_ped.par.Te_sep ≈ Te_sep_sol rtol = FUSE.SOL_PEDESTAL_CONVERGENCE
+    @test actor_solped.residual < FUSE.SOL_PEDESTAL_CONVERGENCE
+    @test !FUSE.solves_separatrix_ti(actor_solped.actor_sol.SOL_actor) # the box model does not set Ti
+    @test FUSE.separatrix_change(actor_solped) ≈ ((actor_ped.par.Te_sep - 80.0) / 80.0)^2
+    FUSE.finalize(FUSE.step(actor_solped))
+    @test FUSE.separatrix_change(actor_solped) < FUSE.SOL_PEDESTAL_CONVERGENCE^2
+
+    # SOL models that do not populate the separatrix are rejected
+    act.ActorSOL.model = :none
+    @test_throws AssertionError FUSE.ActorSOLPedestal(dd, act.ActorSOLPedestal, act, actor_ped)
+    act.ActorStationaryPlasma.couple_sol = true
+    @test_throws AssertionError FUSE.ActorStationaryPlasma(dd, act.ActorStationaryPlasma, act)
+end
+
 @testset "ActorEquilibrium vacuum slices" begin
     ini, act = FUSE.case_parameters(:D3D, :default)
     dd = IMAS.dd()
@@ -395,4 +492,73 @@ end
     index = [findfirst(k -> with_wall.r[k] == r && with_wall.z[k] == z, eachindex(with_wall.r)) for (r, z) in zip(sol_only.r, sol_only.z)]
     @test all(!isnothing, index)
     @test sol_only.q_core_rad == with_wall.q_core_rad[index]
+end
+
+@testset "pedestal Te/Ti split" begin
+    # pure closure functions
+    ne, ni, ae, ai = 4e19, 3.5e19, 300.0, 100.0
+    Pstar = 4e19 * 500.0
+    for (chi_i_neo, f) in ((0.0, 1.0), (0.2, 1.0), (0.2, 0.1))
+        χe = FUSE.pedestal_chi_e(Pstar, ne, ni, ae, ai, chi_i_neo, f)
+        @test χe > 0.0
+        @test ne * ae / χe + ni * ai / (chi_i_neo + f * χe) ≈ Pstar
+    end
+    @test isnan(FUSE.pedestal_chi_e(-1.0, ne, ni, ae, ai, 0.2, 1.0))
+
+    split0 = (model=:ratio, Te_sep=80.0, Ti_sep=200.0, Ti_over_Te=1.2, rho_top=0.93, f=NaN, chi_i_neo=0.0, ae, ai, Qe=NaN, Qi=NaN, De=NaN, De_over_chi_e_expected=NaN)
+    p_ped = 1.5e4 # Pa
+    for (model, f, chi_i_neo) in ((:ratio, NaN, 0.0), (:increment, NaN, 0.0), (:fingerprint, 0.1, 0.0), (:fingerprint, 0.1, 0.2))
+        split = merge(split0, (; model, f, chi_i_neo))
+        T = FUSE.pedestal_temperatures(split, p_ped, ne, ni)
+        @test FUSE.IMAS.mks.e * (ne * T.Te_ped + ni * T.Ti_ped) ≈ p_ped
+        if model == :ratio
+            @test T.Ti_ped / T.Te_ped ≈ 1.2
+        elseif model == :increment
+            @test (T.Ti_ped - 200.0) / (T.Te_ped - 80.0) ≈ 1.2
+        elseif model == :fingerprint && chi_i_neo == 0.0
+            @test (T.Ti_ped - 200.0) / (T.Te_ped - 80.0) ≈ (ai / ae) / f
+        end
+        # closure on Te_ped (WPED) is consistent with closure on pressure (EPED)
+        @test FUSE.pedestal_ti(split, T.Te_ped).Ti_ped ≈ T.Ti_ped
+    end
+    # bracketed bisection
+    sol = FUSE.solve_pedestal_ti(T -> 500.0 - 0.5 * T - T, 100.0, 1000.0)
+    @test sol.converged
+    @test sol.T ≈ 500.0 / 1.5 atol = 0.5
+    @test !FUSE.solve_pedestal_ti(T -> 1.0, 100.0, 1000.0).converged
+
+    # pressure below separatrix temperatures at pedestal density: separatrix Ti/Te is kept
+    T = FUSE.pedestal_temperatures(merge(split0, (model=:increment,)), 100.0, ne, ni)
+    @test T.Ti_ped / T.Te_ped ≈ 200.0 / 80.0
+
+    # through ActorPedestal
+    ini, act = FUSE.case_parameters(:D3D, :default)
+    dd0 = FUSE.init(ini, act)
+    rho_nml, rho_ped = act.ActorFluxMatcher.rho_transport[end-1:end]
+    kw = (ip_from=:core_profiles, βn_from=:core_profiles, ne_from=:pulse_schedule, zeff_from=:pulse_schedule, rho_nml, rho_ped, Te_sep=80.0, Ti_sep=200.0)
+    ratio = Dict{Tuple{Symbol,Symbol},Float64}()
+    for model in (:EPED, :WPED), (Ti_ped_model, fingerprint_mode) in ((:ratio, :MHD), (:increment, :MHD), (:fingerprint, :MHD), (:fingerprint, :MTM))
+        dd = deepcopy(dd0)
+        actor = FUSE.ActorPedestal(dd, act.ActorPedestal, act; model, Ti_ped_model, fingerprint_mode, kw...)
+        FUSE.finalize(FUSE.step(actor))
+        s = actor.ped_actor.ti_split
+        @test s.model == Ti_ped_model
+        @test s.Te_ped > 80.0 && s.Ti_ped > 0.0
+        @test all(isfinite, dd.core_profiles.profiles_1d[].t_i_average)
+        if Ti_ped_model == :ratio
+            @test s.Ti_ped ≈ s.Te_ped
+        elseif Ti_ped_model == :fingerprint
+            @test s.chi_e > 0.0 && s.chi_i_neo > 0.0
+            ratio[(model, fingerprint_mode)] = s.Ti_ped / s.Te_ped
+            if model == :EPED
+                # Ti_ped consistent with collisional exchange and χi_neo recomputed on the resulting profiles
+                @test length(s.Ti_ped_history) > 2
+                @test s.Ti_ped ≈ s.Ti_ped_history[end] atol = 5.0
+                @test dd.core_profiles.profiles_1d[].t_i_average[end] ≈ 200.0 rtol = 0.2
+            end
+        end
+    end
+    # ions closer to neoclassical (MTM) hold a higher Ti_ped than MHD-like transport, for the same pedestal pressure
+    @test ratio[(:EPED, :MTM)] > ratio[(:EPED, :MHD)]
+    @test ratio[(:WPED, :MTM)] > ratio[(:WPED, :MHD)]
 end
