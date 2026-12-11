@@ -103,6 +103,45 @@ using Test
         FUSE.ad_flux_match_errors!(F, z, actor, initial_cp1d)
         @test F ≈ primal rtol = 1e-2
     end
+
+    @testset "forward-mode residual with MXH_modes = 2" begin
+        # InputTGLF fits the flux surfaces with more than one MXH mode inside the wall: the forward-mode evaluation
+        # must pass it, as ActorTGLF does (without it, ad_flux_match_errors! threw a MethodError in rec_to_mxh_coeffs)
+        dd_test = deepcopy(dd)
+        act_test = deepcopy(act)
+        act_test.ActorTGLF.model = :TGLFNN
+        act_test.ActorTGLF.MXH_modes = 2
+        act_test.ActorFluxMatcher.algorithm = :none
+        act_test.ActorFluxMatcher.consistent_fast_pressure = true
+        actor = FUSE.ActorFluxMatcher(dd_test, act_test)
+        cp1d = dd_test.core_profiles.profiles_1d[]
+        initial_cp1d = FUSE.cp1d_copy_primary_quantities(cp1d)
+        z = FUSE.scale_z_profiles(FUSE.pack_z_profiles(cp1d, actor.par)[1])
+        primal = FUSE.flux_match_errors(actor, z, initial_cp1d).errors
+        F = similar(primal)
+        FUSE.ad_flux_match_errors!(F, z, actor, initial_cp1d)
+        @test F ≈ primal rtol = 1e-2
+    end
+end
+
+@testset "forward-mode residual with parallel_flow = :species" begin
+    # the forward-mode evaluation builds its own TGLF inputs: they must be those ActorTGLF builds for the primal
+    # residual. With the default :exb inputs in place of :species they were 3.5 % off the residual on this sample
+    dd = IMAS.json2imas(joinpath(pkgdir(FUSE), "sample", "D3D_standard_Lmode.json"); show_warnings=false)
+    act = FUSE.ParametersActors()
+    act.ActorTGLF.tglfnn_model = "sat1_em_d3d"
+    act.ActorTGLF.parallel_flow = :species
+    act.ActorFluxMatcher.algorithm = :none
+    act.ActorFluxMatcher.consistent_fast_pressure = true
+    act.ActorFluxMatcher.evolve_pedestal = false
+    actor = FUSE.ActorFluxMatcher(dd, act)
+    cp1d = dd.core_profiles.profiles_1d[]
+    initial_cp1d = FUSE.cp1d_copy_primary_quantities(cp1d)
+    z = FUSE.scale_z_profiles(FUSE.pack_z_profiles(cp1d, actor.par)[1])
+    primal = FUSE.flux_match_errors(actor, z, initial_cp1d).errors
+    F = similar(primal)
+    FUSE.ad_flux_match_errors!(F, z, actor, initial_cp1d)
+    @test F ≈ primal rtol = 1e-10
 end
 
 @testset "forward_ad Jacobian does not replace the solver's residual" begin
