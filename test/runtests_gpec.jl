@@ -1,20 +1,23 @@
 using FUSE
+using GeneralizedPerturbedEquilibrium
 using Test
 
 @testset "ActorGPEC" begin
     ini, act = FUSE.case_parameters(:D3D, :default)
     dd = FUSE.init(ini, act)
 
-    @test length(dd.equilibrium.time_slice) > 0
+    # another actor's entry in the same time slice must survive
+    mhd = resize!(dd.mhd_linear.time_slice; wipe=false)
+    resize!(mhd.toroidal_mode, "perturbation_type.name" => "Troyon no-wall", "n_tor" => 1)
 
-    act.ActorGPEC.nn_low   = 1
-    act.ActorGPEC.nn_high  = 1
-    act.ActorGPEC.vac_flag = true
-    act.ActorGPEC.verbose  = false
+    actor = FUSE.ActorGPEC(dd, act)
 
-    FUSE.ActorGPEC(dd, act)
-
-    @test length(dd.mhd_linear.time_slice) > 0
-    @test length(dd.mhd_linear.time_slice[1].toroidal_mode) == 1
-    @test real(dd.mhd_linear.time_slice[1].toroidal_mode[1].energy_perturbed) > 0
+    modes = dd.mhd_linear.time_slice[].toroidal_mode
+    @test length(modes) == 2
+    @test modes[1].perturbation_type.name == "Troyon no-wall"
+    mode = modes[2]
+    @test mode.perturbation_type.name == "GPEC no-wall"
+    @test mode.n_tor == 1
+    @test mode.energy_perturbed == actor.δW[1].second
+    @test isfinite(mode.energy_perturbed)
 end

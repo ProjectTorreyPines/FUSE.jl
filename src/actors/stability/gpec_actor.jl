@@ -2,72 +2,51 @@
 #  ActorGPEC  #
 #= ========= =#
 @actor_parameters_struct ActorGPEC{T} begin
-    # Toroidal mode numbers
-    nn_low::Entry{Int} = Entry{Int}("-", "Lowest toroidal mode number to analyze"; default=1)
-    nn_high::Entry{Int} = Entry{Int}("-", "Highest toroidal mode number to analyze"; default=1)
-
-    # Solver flags
-    vac_flag::Entry{Bool} = Entry{Bool}("-", "Compute vacuum (free-boundary) response"; default=true)
-    local_stability_flag::Entry{Bool} = Entry{Bool}("-", "Compute Mercier and ballooning stability across the ψ profile"; default=false)
-
-    # Radial domain truncation
-    psilow::Entry{T} = Entry{T}("-", "Lower radial boundary (normalized flux, 0=axis, 1=edge)"; default=1e-4)
-    psihigh::Entry{T} = Entry{T}("-", "Upper radial boundary (normalized flux, 0=axis, 1=edge)"; default=0.994)
-    psiedge::Entry{T} = Entry{T}("-", "Start of the edge δW(ψ) scan over [psiedge, psihigh]; set ≥ psihigh to disable"; default=0.99)
-
-    # Grid resolution
-    mpsi::Entry{Int} = Entry{Int}("-", "Number of radial grid points"; default=64)
-    mtheta::Entry{Int} = Entry{Int}("-", "Number of poloidal grid points"; default=256)
-
-    # Coordinate system
-    jac_type::Switch{String} = Switch{String}(["hamada", "pest", "equal_arc", "boozer", "park"], "-", "Jacobian coordinate type"; default="hamada")
-
-    # IMAS/COCOS convention
-    imas_cocos::Entry{Int} = Entry{Int}("-", "IMAS COCOS convention (11=IMAS standard, 2=GPEC internal)"; default=11)
-
-    # Wall configuration
-    wall_shape::Switch{String} = Switch{String}(["conformal", "nowall"], "-", "Wall geometry: conformal to plasma or nowall"; default="nowall")
-    wall_a::Entry{T} = Entry{T}("-", "Conformal wall distance from the plasma in units of the minor radius 0.5(max R - min R)")
-
-    # q-surface search lower bound (q must exceed this value somewhere in domain)
-    qlow::Entry{T} = Entry{T}("-", "Minimum q value for rational surface search"; default=0.0)
-
-    # Diagnostics and output
-    do_plot::Entry{Bool} = act_common_parameters(; do_plot=false)
+    nn_low::Entry{Int} = Entry{Int}("-", "Lowest toroidal mode number n"; default=1, check=x -> @assert x >= 1 "must be: nn_low >= 1")
+    nn_high::Entry{Int} = Entry{Int}("-", "Highest toroidal mode number n (each extra n adds substantially to the runtime)"; default=1)
+    psilow::Entry{T} = Entry{T}("-", "Inner boundary of the radial domain in normalized poloidal flux"; default=1e-4)
+    psihigh::Entry{T} = Entry{T}("-", "Outer boundary of the radial domain in normalized poloidal flux"; default=0.994)
+    dW_edge_scan_start::Entry{T} =
+        Entry{T}("-", "Start of the edge δW(ψ) scan over [dW_edge_scan_start, psihigh]; set ≥ psihigh to disable the scan"; default=0.99)
+    truncate_at_dW_peak::Entry{Bool} = Entry{Bool}("-", "Take the peak of the edge δW(ψ) scan as the plasma edge"; default=false)
+    qlow::Entry{T} = Entry{T}("-", "Integration starts at the outermost crossing of q = qlow (no effect if q ≥ qlow everywhere)"; default=0.0)
+    mpsi::Entry{Int} = Entry{Int}("-", "Number of radial grid intervals (0 selects GPEC's automatic grid)"; default=0)
+    mtheta::Entry{Int} = Entry{Int}("-", "Number of poloidal grid points"; default=512)
+    jac_type::Switch{Symbol} = Switch{Symbol}([:hamada, :pest, :equal_arc, :boozer, :park], "-", "Flux coordinate Jacobian"; default=:hamada)
+    wall::Switch{Symbol} = Switch{Symbol}([:nowall, :conformal], "-", "Ideal conducting wall"; default=:nowall)
+    wall_standoff_fraction::Entry{T} =
+        Entry{T}("-", "Conformal wall distance from the plasma in units of the minor radius 0.5(max R - min R); used only by `wall = :conformal`")
     verbose::Entry{Bool} = act_common_parameters(; verbose=false)
 end
 
-mutable struct ActorGPEC{D,P} <: AbstractActor{D,P}
-    dd::IMAS.dd{D}
+mutable struct ActorGPEC{D,P} <: SingleAbstractActor{D,P}
+    dd::IMAS.DD{D}
     par::OverrideParameters{P,FUSEparameters__ActorGPEC{P}}
+    ffs::Any # GPEC ForceFreeStatesResult of the last run
+    δW::Vector{Pair{Int,Float64}} # least-stable total energy for each toroidal mode number n
 end
 
-function ActorGPEC(dd::IMAS.dd{D}, par::FUSEparameters__ActorGPEC{P}; kw...) where {D<:Real,P<:Real}
+function ActorGPEC(dd::IMAS.DD{D}, par::FUSEparameters__ActorGPEC{P}; kw...) where {D<:Real,P<:Real}
     logging_actor_init(ActorGPEC)
     par = OverrideParameters(par; kw...)
-    return ActorGPEC{D,P}(dd, par)
+    return ActorGPEC{D,P}(dd, par, nothing, Pair{Int,Float64}[])
 end
 
 """
-    ActorGPEC(dd::IMAS.dd, act::ParametersAllActors; kw...)
+    ActorGPEC(dd::IMAS.DD, act::ParametersAllActors; kw...)
 
-Evaluates ideal MHD stability of the equilibrium in `dd.equilibrium` with GPEC.
-Requires GeneralizedPerturbedEquilibrium.jl to be loaded (`using GeneralizedPerturbedEquilibrium`).
+Evaluates the ideal MHD stability of the equilibrium in `dd.equilibrium.time_slice[]` with
+[GPEC](https://github.com/OpenFUSIONToolkit/GPEC): the free-boundary total energy δW of the least-stable
+mode for each toroidal mode number n = `nn_low:nn_high`. δW < 0 means the plasma is ideal-MHD unstable to that n.
 
-# Physics computed
-- Least-stable total energy δW for each toroidal mode n = nn_low:nn_high (δW < 0 means unstable)
-
-# Key parameters
-- `nn_low`, `nn_high`: toroidal mode number range
-- `psilow`, `psihigh`: radial domain in normalized poloidal flux
-- `psiedge`: start of the edge δW scan
-- `wall_shape`, `wall_a`: vacuum wall; `wall_a` is required for a conformal wall
+GPEC is an optional dependency: load it with `using GeneralizedPerturbedEquilibrium` before running this actor.
 
 !!! note
 
-    Stores results in `dd.mhd_linear.time_slice[].toroidal_mode[].energy_perturbed`
+    Stores data in `dd.mhd_linear.time_slice[].toroidal_mode[].energy_perturbed`, in entries named `"GPEC no-wall"`
+    or `"GPEC conformal wall"` depending on `act.ActorGPEC.wall`
 """
-function ActorGPEC(dd::IMAS.dd, act::ParametersAllActors; kw...)
+function ActorGPEC(dd::IMAS.DD, act::ParametersAllActors; kw...)
     actor = ActorGPEC(dd, act.ActorGPEC; kw...)
     step(actor)
     finalize(actor)
@@ -75,26 +54,30 @@ function ActorGPEC(dd::IMAS.dd, act::ParametersAllActors; kw...)
 end
 
 function _step(actor::ActorGPEC)
-    dd = actor.dd
+    par = actor.par
 
-    # Verify equilibrium exists
-    if length(dd.equilibrium.time_slice) == 0
-        error("ActorGPEC: No equilibrium found in dd.equilibrium.time_slice")
-    end
+    @assert par.nn_high >= par.nn_low "ActorGPEC: nn_high=$(par.nn_high) must be ≥ nn_low=$(par.nn_low)"
 
     ext = Base.get_extension(@__MODULE__, :GeneralizedPerturbedEquilibriumExt)
-    ext === nothing && throw(MissingExtensionError("ActorGPEC", "GeneralizedPerturbedEquilibrium"))
-    ext.gpec_step!(actor)
+    if ext === nothing
+        throw(MissingExtensionError("ActorGPEC", "GeneralizedPerturbedEquilibrium"))
+    end
+    actor.ffs = ext.gpec_solve(actor)
+    actor.δW = ext.least_stable_energies(actor.ffs)
 
     return actor
 end
 
 function _finalize(actor::ActorGPEC)
     dd = actor.dd
+    par = actor.par
 
-    # Validate results were written
-    if length(dd.mhd_linear.time_slice) == 0
-        @warn "ActorGPEC: No results written to dd.mhd_linear.time_slice"
+    name = par.wall == :nowall ? "GPEC no-wall" : "GPEC conformal wall"
+    mhd = resize!(dd.mhd_linear.time_slice; wipe=false)
+    for (n, δW) in actor.δW
+        mode = resize!(mhd.toroidal_mode, "perturbation_type.name" => name, "n_tor" => n)
+        mode.perturbation_type.description = "GPEC least-stable ideal MHD total energy δW (δW < 0 is unstable)"
+        mode.energy_perturbed = δW
     end
 
     return actor

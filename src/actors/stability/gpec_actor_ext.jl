@@ -2,23 +2,36 @@
 #  ActorGPEC  #
 #= ========= =#
 import GeneralizedPerturbedEquilibrium as GPEC
+import FUSE: Logging, LoggingExtras
 
-function gpec_step!(actor::ActorGPEC)
+"""
+    gpec_solve(actor::ActorGPEC)
+
+Runs GPEC's force-free-states stage on `dd.equilibrium.time_slice[]` and returns its `ForceFreeStatesResult`
+"""
+function gpec_solve(actor::ActorGPEC)
     dd = actor.dd
     par = actor.par
 
-    eq_config = GPEC.Equilibrium.EquilibriumConfig(; eq_type="imas", jac_type=par.jac_type, psilow=par.psilow,
-        psihigh=par.psihigh, mpsi=par.mpsi, mtheta=par.mtheta, imas_cocos=par.imas_cocos)
-    equil = GPEC.Equilibrium.setup_equilibrium(eq_config, dd)
+    # GPEC reports its progress with @info: show it only when verbose
+    logger = par.verbose ? Logging.current_logger() : LoggingExtras.MinLevelLogger(Logging.current_logger(), Logging.Warn)
+    return Logging.with_logger(logger) do
+        equil = GPEC.PlasmaEquilibrium(dd; jac_type=string(par.jac_type), par.psilow, par.psihigh, par.mpsi, par.mtheta)
 
-    wall = par.wall_shape == "nowall" ? GPEC.Vacuum.WallShapeSettings(; shape="nowall") :
-           GPEC.Vacuum.WallShapeSettings(; shape=par.wall_shape, a=par.wall_a)
-    problem = GPEC.EulerLagrangeProblem(equil; nn=par.nn_low:par.nn_high, wall, vac_flag=par.vac_flag,
-        local_stability_flag=par.local_stability_flag, psiedge=par.psiedge, qlow=par.qlow,
-        write_outputs_to_HDF5=false, verbose=par.verbose)
-    ffs = GPEC.solve(problem, GPEC.Riccati())
+        wall = par.wall == :nowall ? nothing : GPEC.Vacuum.ConformalWall(; standoff_fraction=par.wall_standoff_fraction)
+        problem = GPEC.ForceBalanceProblem(equil; nn=par.nn_low:par.nn_high, wall, vac_flag=true, par.qlow,
+            par.dW_edge_scan_start, par.truncate_at_dW_peak)
 
-    GPEC.write_imas(dd, (; ffs))
+        return GPEC.solve(problem, GPEC.Riccati(); par.verbose)
+    end
+end
 
-    return actor
+"""
+    least_stable_energies(ffs)
+
+`n => δW` of the least-stable (minimum real part) free-boundary total energy for each toroidal mode number n
+"""
+function least_stable_energies(ffs)
+    fb = ffs.free_boundary
+    return [ffs.nlow + j => minimum(real, fb.et[fb.n_tor_idx.==j]) for j in 0:ffs.npert-1]
 end
