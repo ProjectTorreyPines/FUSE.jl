@@ -21,7 +21,7 @@ plot(dd.equilibrium)
 
 plot(dd.core_profiles)
 
-plot(dd.core_sources)</code></pre><img src="tutorial-c30441ad.svg" alt="Example block output"/><p>We can <code>@checkin</code> and <code>@checkout</code> variables with an associated tag.</p><p>This is handy to save and restore (checkpoint) our progress without having to always start from scratch (we&#39;ll use this later).</p><pre><code class="language-julia hljs">@checkin :init dd ini act</code></pre><h2 id="Running-Actors"><a class="docs-heading-anchor" href="#Running-Actors">Running Actors</a><a id="Running-Actors-1"></a><a class="docs-heading-anchor-permalink" href="#Running-Actors" title="Permalink"></a></h2><p>Let&#39;s now run a series of actors and play around with plotting to get a sense of what each individual actor does.</p><p>Here&#39;s how we can restore things back to after the initialization stage (in case we did anything else in between)</p><pre><code class="language-julia hljs">@checkout :init dd ini act</code></pre><p>Actors in FUSE can be executed by passing two arguments to them: <code>dd</code> and <code>act</code>.</p><p>Let&#39;s start by positioning the PF coils, so that we stand a chance to reproduce the desired plasma shape. This will be important to ensure the stability of the <code>ActorStationaryPlasma</code> that we are going to run next.</p><pre><code class="language-julia hljs">FUSE.ActorPFdesign(dd, act; do_plot=true); # instead of setting `act.ActorPFdesign.do_plot=true` we can just pass `do_plot=true` as argument without chaning `act`</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">actors: PFdesign</code></pre><p>The <code>ActorStationaryPlasma</code> iterates between plasma transport, pedestal, equilibrium and sources to return a self-consistent plasma solution</p><pre><code class="language-julia hljs">peq = plot(dd.equilibrium; label=&quot;before&quot;)
+plot(dd.core_sources)</code></pre><img src="tutorial-8732c261.svg" alt="Example block output"/><p>We can <code>@checkin</code> and <code>@checkout</code> variables with an associated tag.</p><p>This is handy to save and restore (checkpoint) our progress without having to always start from scratch (we&#39;ll use this later).</p><pre><code class="language-julia hljs">@checkin :init dd ini act</code></pre><h2 id="Running-Actors"><a class="docs-heading-anchor" href="#Running-Actors">Running Actors</a><a id="Running-Actors-1"></a><a class="docs-heading-anchor-permalink" href="#Running-Actors" title="Permalink"></a></h2><p>Let&#39;s now run a series of actors and play around with plotting to get a sense of what each individual actor does.</p><p>Here&#39;s how we can restore things back to after the initialization stage (in case we did anything else in between)</p><pre><code class="language-julia hljs">@checkout :init dd ini act</code></pre><p>Actors in FUSE can be executed by passing two arguments to them: <code>dd</code> and <code>act</code>.</p><p>Let&#39;s start by positioning the PF coils, so that we stand a chance to reproduce the desired plasma shape. This will be important to ensure the stability of the <code>ActorStationaryPlasma</code> that we are going to run next.</p><pre><code class="language-julia hljs">FUSE.ActorPFdesign(dd, act; do_plot=true); # instead of setting `act.ActorPFdesign.do_plot=true` we can just pass `do_plot=true` as argument without chaning `act`</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">actors: PFdesign</code></pre><p>The <code>ActorStationaryPlasma</code> iterates between plasma transport, pedestal, equilibrium and sources to return a self-consistent plasma solution</p><pre><code class="language-julia hljs">peq = plot(dd.equilibrium; label=&quot;before&quot;)
 pcp = plot(dd.core_profiles; color=:gray, label=&quot;before&quot;)
 #act.ActorFluxMatcher.verbose = true
 act.ActorFluxMatcher.algorithm = :anderson
@@ -45,7 +45,7 @@ actors:   QED
 actors:  SawteethSource
 actors:  Equilibrium
 actors:   TEQUILA
-actors:  --------------- 1/5 @ 417.37%
+actors:  --------------- 1/5 @ 416.95%
 actors:  Sources
 actors:   SimpleEC
 actors:   SimpleIC
@@ -63,7 +63,7 @@ actors:   QED
 actors:  SawteethSource
 actors:  Equilibrium
 actors:   TEQUILA
-actors:  --------------- 2/5 @ 472.09%
+actors:  --------------- 2/5 @ 471.66%
 actors:  Sources
 actors:   SimpleEC
 actors:   SimpleIC
@@ -81,7 +81,7 @@ actors:   QED
 actors:  SawteethSource
 actors:  Equilibrium
 actors:   TEQUILA
-actors:  --------------- 3/5 @ 261.71%
+actors:  --------------- 3/5 @ 263.30%
 actors:  Sources
 actors:   SimpleEC
 actors:   SimpleIC
@@ -99,7 +99,7 @@ actors:   QED
 actors:  SawteethSource
 actors:  Equilibrium
 actors:   TEQUILA
-actors:  --------------- 4/5 @ 211.19%
+actors:  --------------- 4/5 @ 209.66%
 actors:  Sources
 actors:   SimpleEC
 actors:   SimpleIC
@@ -117,19 +117,19 @@ actors:   QED
 actors:  SawteethSource
 actors:  Equilibrium
 actors:   TEQUILA
-actors:  --------------- 5/5 @ 157.36%
-┌ Warning: Max number of iterations (5) has been reached with convergence error of (1)[0.209, 0.236, 0.131, 0.106, 0.079](5) compared to threshold of 0.05
-└ @ FUSE ~/work/FUSE.jl/FUSE.jl/src/actors/compound/stationary_plasma_actor.jl:214</code></pre><p>we can compare equilibrium before and after the self-consistency loop</p><pre><code class="language-julia hljs">plot!(peq, dd.equilibrium; label=&quot;after&quot;)</code></pre><img src="tutorial-d19888ab.svg" alt="Example block output"/><p>we can compare core_profiles before and after the self-consistency loop</p><pre><code class="language-julia hljs">plot!(pcp, dd.core_profiles; label=&quot;after&quot;)</code></pre><img src="tutorial-80917479.svg" alt="Example block output"/><p>here are the sources</p><pre><code class="language-julia hljs">plot(dd.core_sources)</code></pre><img src="tutorial-6d5df181.svg" alt="Example block output"/><p>and the flux-matched transport</p><pre><code class="language-julia hljs">plot(dd.core_transport)</code></pre><img src="tutorial-013dd671.svg" alt="Example block output"/><p>HFS sizing actor changes the thickness of the OH and TF layers on the high field side to satisfy current and stresses constraints</p><pre><code class="language-julia hljs">plot(dd.build)
+actors:  --------------- 5/5 @ 142.52%
+┌ Warning: Max number of iterations (5) has been reached with convergence error of (1)[0.208, 0.236, 0.132, 0.105, 0.071](5) compared to threshold of 0.05
+└ @ FUSE ~/work/FUSE.jl/FUSE.jl/src/actors/compound/stationary_plasma_actor.jl:214</code></pre><p>we can compare equilibrium before and after the self-consistency loop</p><pre><code class="language-julia hljs">plot!(peq, dd.equilibrium; label=&quot;after&quot;)</code></pre><img src="tutorial-8137cb99.svg" alt="Example block output"/><p>we can compare core_profiles before and after the self-consistency loop</p><pre><code class="language-julia hljs">plot!(pcp, dd.core_profiles; label=&quot;after&quot;)</code></pre><img src="tutorial-0a10baed.svg" alt="Example block output"/><p>here are the sources</p><pre><code class="language-julia hljs">plot(dd.core_sources)</code></pre><img src="tutorial-eb61085d.svg" alt="Example block output"/><p>and the flux-matched transport</p><pre><code class="language-julia hljs">plot(dd.core_transport)</code></pre><img src="tutorial-2bcc60b6.svg" alt="Example block output"/><p>HFS sizing actor changes the thickness of the OH and TF layers on the high field side to satisfy current and stresses constraints</p><pre><code class="language-julia hljs">plot(dd.build)
 FUSE.ActorHFSsizing(dd, act);
-plot!(dd.build; cx=false)</code></pre><img src="tutorial-c1794f2d.svg" alt="Example block output"/><p>The stresses on the center stack are stored in the <code>solid_mechanics</code> IDS</p><pre><code class="language-julia hljs">plot(dd.solid_mechanics.center_stack.stress)</code></pre><img src="tutorial-f21061ed.svg" alt="Example block output"/><p>LFS sizing actors change location of the outer TF leg to meet ripple requirements</p><pre><code class="language-julia hljs">plot(dd.build)
+plot!(dd.build; cx=false)</code></pre><img src="tutorial-b2505b14.svg" alt="Example block output"/><p>The stresses on the center stack are stored in the <code>solid_mechanics</code> IDS</p><pre><code class="language-julia hljs">plot(dd.solid_mechanics.center_stack.stress)</code></pre><img src="tutorial-647789f9.svg" alt="Example block output"/><p>LFS sizing actors change location of the outer TF leg to meet ripple requirements</p><pre><code class="language-julia hljs">plot(dd.build)
 FUSE.ActorLFSsizing(dd, act);
-plot!(dd.build; cx=false)</code></pre><img src="tutorial-fd5c5179.svg" alt="Example block output"/><p>A custom <code>show()</code> method is defined to print the summary of <code>dd.build.layer</code></p><pre><code class="language-julia hljs">dd.build.layer</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi"><span class="sgr1">23×10 DataFrame</span>
+plot!(dd.build; cx=false)</code></pre><img src="tutorial-e24463fe.svg" alt="Example block output"/><p>A custom <code>show()</code> method is defined to print the summary of <code>dd.build.layer</code></p><pre><code class="language-julia hljs">dd.build.layer</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi"><span class="sgr1">23×10 DataFrame</span>
 <span class="sgr1"> Row </span>│<span class="sgr1"> group   details                            type      ΔR          R_start   R_end     material      area        volume     shape           </span>
 <span class="sgr1">     </span>│<span class="sgr90"> String  String                             String    Float64     Float64   Float64   String        Float64     Float64    String          </span>
 ─────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-   1 │ in                                                   1.48711      0.0       1.48711  steel          20.2048      99.6462  rectangle
-   2 │ in                                         oh        0.300103     1.48711   1.78721  nb3sn           7.00907     81.126   rectangle
-   3 │ hfs                                        tf        1.51073      1.78721   3.29794  nb3sn_kdemo    42.9435     889.858   convex hull
+   1 │ in                                                   1.45924      0.0       1.45924  steel          20.2048      99.6462  rectangle
+   2 │ in                                         oh        0.324633     1.45924   1.78388  nb3sn           7.00907     81.126   rectangle
+   3 │ hfs                                        tf        1.51407      1.78388   3.29794  nb3sn_kdemo    42.9435     889.858   convex hull
    4 │ hfs     gap tf vacuum vessel                         0.0          3.29794   3.29794  vacuum          7.50317    492.371   double ellipse
    5 │ hfs     vacuum  outer                      vessel    0.0982993    3.29794   3.39624  steel           3.06261    124.651   negative offset
    6 │ hfs     gap water                                    0.147449     3.39624   3.54369  water           4.48005    182.456   negative offset
@@ -147,12 +147,12 @@ plot!(dd.build; cx=false)</code></pre><img src="tutorial-fd5c5179.svg" alt="Exam
   18 │ lfs     gap water                                    0.147449    10.2965   10.4439   water           4.48005    182.456   negative offset
   19 │ lfs     vacuum  outer                      vessel    0.0982993   10.4439   10.5422   steel           3.06261    124.651   negative offset
   20 │ lfs     gap tf vacuum vessel                         0.775582    10.5422   11.3178   vacuum          7.50317    492.371   double ellipse
-  21 │ lfs                                        tf        1.51073     11.3178   12.8285   nb3sn_kdemo    42.9435     889.858   convex hull
-  22 │ out                                                  1.96599      0.0      14.7945   vacuum        165.654     8494.68
-  23 │ out                                        cryostat  0.0982993    0.0      14.8928   steel           4.88783    312.044   silo</code></pre><p>ActorHFSsizing and ActorLFSsizing only change the layer&#39;s thicknesses, so we then need to trigger a build of the 2D cross-sections after them:</p><pre><code class="language-julia hljs">FUSE.ActorCXbuild(dd, act);
-plot(dd.build)</code></pre><img src="tutorial-daa2ca58.svg" alt="Example block output"/><p>Generate passive structures information (for now the vacuum vessel)</p><pre><code class="language-julia hljs">FUSE.ActorPassiveStructures(dd, act)
-plot(dd.pf_passive)</code></pre><img src="tutorial-70e07dbb.svg" alt="Example block output"/><p>We can now give the PF coils their final position given the new build</p><pre><code class="language-julia hljs">actor = FUSE.ActorPFdesign(dd, act);
-plot(actor) # some actors define their own plot</code></pre><img src="tutorial-23788352.svg" alt="Example block output"/><p>With information about both pf<em>active and pf</em>passive we can now evaluate vertical stability</p><pre><code class="language-julia hljs">FUSE.ActorVerticalStability(dd, act)
+  21 │ lfs                                        tf        1.51407     11.3178   12.8319   nb3sn_kdemo    42.9435     889.858   convex hull
+  22 │ out                                                  1.96599      0.0      14.7979   vacuum        165.654     8494.68
+  23 │ out                                        cryostat  0.0982993    0.0      14.8962   steel           4.88783    312.044   silo</code></pre><p>ActorHFSsizing and ActorLFSsizing only change the layer&#39;s thicknesses, so we then need to trigger a build of the 2D cross-sections after them:</p><pre><code class="language-julia hljs">FUSE.ActorCXbuild(dd, act);
+plot(dd.build)</code></pre><img src="tutorial-21c34d0b.svg" alt="Example block output"/><p>Generate passive structures information (for now the vacuum vessel)</p><pre><code class="language-julia hljs">FUSE.ActorPassiveStructures(dd, act)
+plot(dd.pf_passive)</code></pre><img src="tutorial-2015761c.svg" alt="Example block output"/><p>We can now give the PF coils their final position given the new build</p><pre><code class="language-julia hljs">actor = FUSE.ActorPFdesign(dd, act);
+plot(actor) # some actors define their own plot</code></pre><img src="tutorial-d0b9147f.svg" alt="Example block output"/><p>With information about both pf<em>active and pf</em>passive we can now evaluate vertical stability</p><pre><code class="language-julia hljs">FUSE.ActorVerticalStability(dd, act)
 IMAS.freeze(dd.mhd_linear)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi"><span class="sgr1">mhd_linear [DETACHED]</span>
 ├─ time<span class="sgr31"> ➡ </span><span class="sgr32">[0]<span class="sgr1"> [s]</span></span>
 └─ <span class="sgr1">time_slice</span>
@@ -164,18 +164,18 @@ IMAS.freeze(dd.mhd_linear)</code></pre><pre class="documenter-example-output"><c
          │  ├─ <span class="sgr1">perturbation_type</span>
          │  │  ├─ description<span class="sgr31"> ➡ </span><span class="sgr35">&quot;Vertical stability margin &gt; 0.15 for stability&quot;</span>
          │  │  └─ name<span class="sgr31"> ➡ </span><span class="sgr35">&quot;m_s&quot;</span>
-         │  └─ stability_metric<span class="sgr31"> ➡ 0.241571</span>
+         │  └─ stability_metric<span class="sgr31"> ➡ 0.243726</span>
          └─ <span class="sgr1">2</span>
             ├─ n_tor<span class="sgr31"> ➡ </span><span class="sgr33">0</span>
             ├─ <span class="sgr1">perturbation_type</span>
             │  ├─ description<span class="sgr31"> ➡ </span><span class="sgr35">&quot;Normalized vertical growth rate &lt; 10 for stability&quot;</span>
             │  └─ name<span class="sgr31"> ➡ </span><span class="sgr35">&quot;γτ&quot;</span>
-            └─ stability_metric<span class="sgr31"> ➡ 4.75137</span>
+            └─ stability_metric<span class="sgr31"> ➡ 4.69749</span>
 </code></pre><p>The <code>ActorNeutronics</code> calculates the heat flux on the first wall</p><pre><code class="language-julia hljs">FUSE.ActorNeutronics(dd, act);
 p = plot(; layout=2, size=(900, 350))
 plot!(p, dd.neutronics.time_slice[].wall_loading, subplot=1)
 plot!(p, FUSE.define_neutrons(dd, 100000)[1], dd.equilibrium.time_slice[]; subplot=1, colorbar_entry=false)
-plot!(p, dd.neutronics.time_slice[].wall_loading; cx=false, subplot=2, ylabel=&quot;&quot;)</code></pre><img src="tutorial-63ebf238.svg" alt="Example block output"/><p>The <code>ActorBlanket</code> will change the thickess of the first wall, breeder, shield, and Li6 enrichment to achieve target TBR</p><pre><code class="language-julia hljs">FUSE.ActorBlanket(dd, act);
+plot!(p, dd.neutronics.time_slice[].wall_loading; cx=false, subplot=2, ylabel=&quot;&quot;)</code></pre><img src="tutorial-82865519.svg" alt="Example block output"/><p>The <code>ActorBlanket</code> will change the thickess of the first wall, breeder, shield, and Li6 enrichment to achieve target TBR</p><pre><code class="language-julia hljs">FUSE.ActorBlanket(dd, act);
 print_tree(IMAS.freeze(dd.blanket); maxdepth=5)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">actors: Blanket
 blanket [DETACHED]
 ├─ module
@@ -183,54 +183,54 @@ blanket [DETACHED]
 │  │  ├─ layer
 │  │  │  ├─ 1
 │  │  │  │  ├─ material ➡ &quot;tungsten&quot;
-│  │  │  │  ├─ midplane_thickness ➡ 0.0290995 [m]
+│  │  │  │  ├─ midplane_thickness ➡ 0.0255509 [m]
 │  │  │  │  └─ name ➡ &quot;lfs first wall&quot;
 │  │  │  ├─ 2
-│  │  │  │  ├─ material ➡ &quot;lithium-lead: Li6/7=3.012%&quot;
-│  │  │  │  ├─ midplane_thickness ➡ 1.15463 [m]
+│  │  │  │  ├─ material ➡ &quot;lithium-lead: Li6/7=2.005%&quot;
+│  │  │  │  ├─ midplane_thickness ➡ 1.12638 [m]
 │  │  │  │  └─ name ➡ &quot;lfs blanket&quot;
 │  │  │  └─ 3
 │  │  │     ├─ material ➡ &quot;steel&quot;
-│  │  │     ├─ midplane_thickness ➡ 0.212126 [m]
+│  │  │     ├─ midplane_thickness ➡ 0.243916 [m]
 │  │  │     └─ name ➡ &quot;lfs high temp shield&quot;
 │  │  ├─ name ➡ &quot;LFS blanket&quot;
 │  │  └─ time_slice
 │  │     └─ 1
-│  │        ├─ peak_escape_flux ➡ 4233.65 [W/m^2]
-│  │        ├─ peak_wall_flux ➡ 1.74289e+06 [W/m^2]
-│  │        ├─ power_incident_neutrons ➡ 1.45543e+08 [W]
+│  │        ├─ peak_escape_flux ➡ 4373.94 [W/m^2]
+│  │        ├─ peak_wall_flux ➡ 1.73691e+06 [W/m^2]
+│  │        ├─ power_incident_neutrons ➡ 1.46299e+08 [W]
 │  │        ├─ power_incident_radiated ➡ 0 [W]
-│  │        ├─ power_thermal_extracted ➡ 1.74652e+08 [W]
-│  │        ├─ power_thermal_neutrons ➡ 1.74652e+08 [W]
+│  │        ├─ power_thermal_extracted ➡ 1.75559e+08 [W]
+│  │        ├─ power_thermal_neutrons ➡ 1.75559e+08 [W]
 │  │        ├─ power_thermal_radiated ➡ 0 [W]
 │  │        ├─ time ➡ 0 [s]
-│  │        └─ tritium_breeding_ratio ➡ 1.32176
+│  │        └─ tritium_breeding_ratio ➡ 1.30656
 │  └─ 2
 │     ├─ layer
 │     │  ├─ 1
 │     │  │  ├─ material ➡ &quot;tungsten&quot;
-│     │  │  ├─ midplane_thickness ➡ 0.0217241 [m]
+│     │  │  ├─ midplane_thickness ➡ 0.02638 [m]
 │     │  │  └─ name ➡ &quot;hfs first wall&quot;
 │     │  ├─ 2
-│     │  │  ├─ material ➡ &quot;lithium-lead: Li6/7=3.012%&quot;
-│     │  │  ├─ midplane_thickness ➡ 0.288404 [m]
+│     │  │  ├─ material ➡ &quot;lithium-lead: Li6/7=2.005%&quot;
+│     │  │  ├─ midplane_thickness ➡ 0.305167 [m]
 │     │  │  └─ name ➡ &quot;hfs blanket&quot;
 │     │  └─ 3
 │     │     ├─ material ➡ &quot;steel&quot;
-│     │     ├─ midplane_thickness ➡ 0.279668 [m]
+│     │     ├─ midplane_thickness ➡ 0.258249 [m]
 │     │     └─ name ➡ &quot;hfs high temp shield&quot;
 │     ├─ name ➡ &quot;HFS blanket&quot;
 │     └─ time_slice
 │        └─ 1
-│           ├─ peak_escape_flux ➡ 70310.1 [W/m^2]
-│           ├─ peak_wall_flux ➡ 1.12859e+06 [W/m^2]
-│           ├─ power_incident_neutrons ➡ 6.39518e+07 [W]
+│           ├─ peak_escape_flux ➡ 65961.9 [W/m^2]
+│           ├─ peak_wall_flux ➡ 1.13287e+06 [W/m^2]
+│           ├─ power_incident_neutrons ➡ 6.40771e+07 [W]
 │           ├─ power_incident_radiated ➡ 0 [W]
-│           ├─ power_thermal_extracted ➡ 7.67422e+07 [W]
-│           ├─ power_thermal_neutrons ➡ 7.67422e+07 [W]
+│           ├─ power_thermal_extracted ➡ 7.68925e+07 [W]
+│           ├─ power_thermal_neutrons ➡ 7.68925e+07 [W]
 │           ├─ power_thermal_radiated ➡ 0 [W]
 │           ├─ time ➡ 0 [s]
-│           └─ tritium_breeding_ratio ➡ 0.420383
+│           └─ tritium_breeding_ratio ➡ 0.452388
 ├─ time ➡ [0] [s]
 └─ tritium_breeding_ratio ➡ [1.1]</code></pre><p>The <code>ActorDivertors</code> actor calculates the divertors heat flux</p><pre><code class="language-julia hljs">FUSE.ActorDivertors(dd, act);
 print_tree(IMAS.freeze(dd.divertors); maxdepth=4)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">actors: Divertors
@@ -241,7 +241,7 @@ divertors [DETACHED]
 │     │  ├─ data ➡ [0] [W]
 │     │  └─ time ➡ [0] [s]
 │     ├─ power_conducted
-│     │  ├─ data ➡ [1.16963e+08] [W]
+│     │  ├─ data ➡ [1.17073e+08] [W]
 │     │  └─ time ➡ [0] [s]
 │     ├─ power_convected
 │     │  ├─ data ➡ [0] [W]
@@ -250,7 +250,7 @@ divertors [DETACHED]
 │     │  ├─ data ➡ [0] [W]
 │     │  └─ time ➡ [0] [s]
 │     ├─ power_incident
-│     │  ├─ data ➡ [1879.38] [W]
+│     │  ├─ data ➡ [1849.23] [W]
 │     │  └─ time ➡ [0] [s]
 │     ├─ power_neutrals
 │     │  ├─ data ➡ [0] [W]
@@ -265,7 +265,7 @@ divertors [DETACHED]
 │     │  ├─ data ➡ [0] [W]
 │     │  └─ time ➡ [0] [s]
 │     ├─ power_thermal_extracted
-│     │  ├─ data ➡ [1879.38] [W]
+│     │  ├─ data ➡ [1849.23] [W]
 │     │  └─ time ➡ [0] [s]
 │     └─ target
 │        ├─ 1
@@ -276,8 +276,8 @@ divertors [DETACHED]
 │
 └─ time ➡ [0] [s]</code></pre><p>The <code>ActorBalanceOfPlant</code> calculates the optimal cooling flow rates for the heat sources (breeder, divertor, and wall) and get an efficiency for the electricity conversion cycle</p><pre><code class="language-julia hljs">FUSE.ActorBalanceOfPlant(dd, act);
 IMAS.freeze(dd.balance_of_plant)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi"><span class="sgr1">balance_of_plant [DETACHED]</span>
-├─ Q_plant<span class="sgr31"> ➡ </span><span class="sgr32">[0.780607]</span>
-├─ power_electric_net<span class="sgr31"> ➡ </span><span class="sgr32">[-3.1812e+07]<span class="sgr1"> [W]</span></span>
+├─ Q_plant<span class="sgr31"> ➡ </span><span class="sgr32">[0.78388]</span>
+├─ power_electric_net<span class="sgr31"> ➡ </span><span class="sgr32">[-3.13375e+07]<span class="sgr1"> [W]</span></span>
 ├─ <span class="sgr1">power_electric_plant_operation</span>
 │  ├─ <span class="sgr1">system</span>
 │  │  ├─ <span class="sgr1">1</span>
@@ -316,16 +316,16 @@ IMAS.freeze(dd.balance_of_plant)</code></pre><pre class="documenter-example-outp
 │  └─ total_power<span class="sgr31"> ➡ </span><span class="sgr32">[1.45e+08]<span class="sgr1"> [W]</span></span>
 ├─ <span class="sgr1">power_plant</span>
 │  ├─ <span class="sgr1">heat_load</span>
-│  │  ├─ breeder<span class="sgr31"> ➡ </span><span class="sgr32">[2.51394e+08]<span class="sgr1"> [W]</span></span>
-│  │  ├─ divertor<span class="sgr31"> ➡ </span><span class="sgr32">[1879.38]<span class="sgr1"> [W]</span></span>
-│  │  └─ wall<span class="sgr31"> ➡ </span><span class="sgr32">[3.34645e+07]<span class="sgr1"> [W]</span></span>
+│  │  ├─ breeder<span class="sgr31"> ➡ </span><span class="sgr32">[2.52451e+08]<span class="sgr1"> [W]</span></span>
+│  │  ├─ divertor<span class="sgr31"> ➡ </span><span class="sgr32">[1849.23]<span class="sgr1"> [W]</span></span>
+│  │  └─ wall<span class="sgr31"> ➡ </span><span class="sgr32">[3.35512e+07]<span class="sgr1"> [W]</span></span>
 │  ├─ power_cycle_type<span class="sgr31"> ➡ </span><span class="sgr35">&quot;rankine&quot;</span>
-│  ├─ power_electric_generated<span class="sgr31"> ➡ </span><span class="sgr32">[1.13188e+08]<span class="sgr1"> [W]</span></span>
-│  └─ total_heat_supplied<span class="sgr31"> ➡ </span><span class="sgr32">[2.8486e+08]<span class="sgr1"> [W]</span></span>
-├─ thermal_efficiency_plant<span class="sgr31"> ➡ </span><span class="sgr32">[0.397346]</span>
+│  ├─ power_electric_generated<span class="sgr31"> ➡ </span><span class="sgr32">[1.13663e+08]<span class="sgr1"> [W]</span></span>
+│  └─ total_heat_supplied<span class="sgr31"> ➡ </span><span class="sgr32">[2.86004e+08]<span class="sgr1"> [W]</span></span>
+├─ thermal_efficiency_plant<span class="sgr31"> ➡ </span><span class="sgr32">[0.397415]</span>
 └─ time<span class="sgr31"> ➡ </span><span class="sgr32">[0]<span class="sgr1"> [s]</span></span>
 </code></pre><p><code>ActorCosting</code> will break down the capital and operational costs</p><pre><code class="language-julia hljs">FUSE.ActorCosting(dd, act)
-plot(dd.costing)</code></pre><img src="tutorial-e4d7c24f.svg" alt="Example block output"/><p>Let&#39;s checkpoint our results</p><pre><code class="language-julia hljs">@checkin :manual dd ini act</code></pre><h2 id="Whole-facility-design"><a class="docs-heading-anchor" href="#Whole-facility-design">Whole facility design</a><a id="Whole-facility-design-1"></a><a class="docs-heading-anchor-permalink" href="#Whole-facility-design" title="Permalink"></a></h2><p>Here we restore the <code>:init</code> checkpoint that we had previously stored. Resetting any changes to <code>dd</code>, <code>ini</code>, and <code>act</code> that we did in the meantime.</p><pre><code class="language-julia hljs">@checkout :init dd ini act</code></pre><p>Actors can call other actors, creating workflows. For example, the <code>ActorWholeFacility</code> can be used to to get a self-consistent stationary whole facility design.</p><pre><code class="language-julia hljs">FUSE.ActorWholeFacility(dd, act);</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">actors: WholeFacility
+plot(dd.costing)</code></pre><img src="tutorial-3aacc050.svg" alt="Example block output"/><p>Let&#39;s checkpoint our results</p><pre><code class="language-julia hljs">@checkin :manual dd ini act</code></pre><h2 id="Whole-facility-design"><a class="docs-heading-anchor" href="#Whole-facility-design">Whole facility design</a><a id="Whole-facility-design-1"></a><a class="docs-heading-anchor-permalink" href="#Whole-facility-design" title="Permalink"></a></h2><p>Here we restore the <code>:init</code> checkpoint that we had previously stored. Resetting any changes to <code>dd</code>, <code>ini</code>, and <code>act</code> that we did in the meantime.</p><pre><code class="language-julia hljs">@checkout :init dd ini act</code></pre><p>Actors can call other actors, creating workflows. For example, the <code>ActorWholeFacility</code> can be used to to get a self-consistent stationary whole facility design.</p><pre><code class="language-julia hljs">FUSE.ActorWholeFacility(dd, act);</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">actors: WholeFacility
 actors:  PFdesign
 actors:  StationaryPlasma
 actors:   --------------- 1/5
@@ -364,7 +364,7 @@ actors:    QED
 actors:   SawteethSource
 actors:   Equilibrium
 actors:    TEQUILA
-actors:   --------------- 2/5 @ 471.51%
+actors:   --------------- 2/5 @ 471.52%
 actors:   Sources
 actors:    SimpleEC
 actors:    SimpleIC
@@ -382,7 +382,7 @@ actors:    QED
 actors:   SawteethSource
 actors:   Equilibrium
 actors:    TEQUILA
-actors:   --------------- 3/5 @ 262.03%
+actors:   --------------- 3/5 @ 262.02%
 actors:   Sources
 actors:    SimpleEC
 actors:    SimpleIC
@@ -400,7 +400,7 @@ actors:    QED
 actors:   SawteethSource
 actors:   Equilibrium
 actors:    TEQUILA
-actors:   --------------- 4/5 @ 210.19%
+actors:   --------------- 4/5 @ 210.04%
 actors:   Sources
 actors:    SimpleEC
 actors:    SimpleIC
@@ -418,7 +418,7 @@ actors:    QED
 actors:   SawteethSource
 actors:   Equilibrium
 actors:    TEQUILA
-actors:   --------------- 5/5 @ 148.36%
+actors:   --------------- 5/5 @ 147.84%
 ┌ Warning: Max number of iterations (5) has been reached with convergence error of (1)[0.208, 0.236, 0.131, 0.105, 0.074](5) compared to threshold of 0.05
 └ @ FUSE ~/work/FUSE.jl/FUSE.jl/src/actors/compound/stationary_plasma_actor.jl:214
 actors:  HFSsizing
@@ -444,55 +444,55 @@ actors:   PowerNeeds
 actors:  Costing
 actors:   CostingARIES</code></pre><p>Let&#39;s check what we got at a glance with the <code>FUSE.digest(dd)</code> function:</p><pre><code class="language-julia hljs">FUSE.digest(dd)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">GEOMETRY                               EQUILIBRIUM                            TEMPERATURES
 ───────────────────────────────────    ───────────────────────────────────    ───────────────────────────────────
-R0 → 6.5 [m]                           B0 → 7.8 [T]                           Te0 → 15.3 [keV]
+R0 → 6.5 [m]                           B0 → 7.8 [T]                           Te0 → 15.2 [keV]
 a → 2.01 [m]                           ip → 12.6 [MA]                         Ti0 → 16.1 [keV]
-1/ϵ → 3.24                             q95 → 6.23                             &lt;Te&gt; → 8.5 [keV]
-κ → 2                                  &lt;Bpol&gt; → 0.793 [T]                     &lt;Ti&gt; → 7.69 [keV]
-δ → 0.588                              βpol_MHD → 0.777                       Te0/&lt;Te&gt; → 1.8
-ζ → -0.0136                            βtor_MHD → 0.00846                     Ti0/&lt;Ti&gt; → 2.1
-Volume → 917 [m³]                      βn_MHD → 1.04
+1/ϵ → 3.24                             q95 → 6.23                             &lt;Te&gt; → 8.48 [keV]
+κ → 2                                  &lt;Bpol&gt; → 0.793 [T]                     &lt;Ti&gt; → 7.66 [keV]
+δ → 0.588                              βpol_MHD → 0.774                       Te0/&lt;Te&gt; → 1.79
+ζ → -0.0136                            βtor_MHD → 0.00844                     Ti0/&lt;Ti&gt; → 2.1
+Volume → 917 [m³]                      βn_MHD → 1.03
 Surface → 753 [m²]
 
 DENSITIES                              PRESSURES                              TRANSPORT
 ───────────────────────────────────    ───────────────────────────────────    ───────────────────────────────────
-ne0 → 8.87e+19 [m⁻³]                   P0 → 0.471 [MPa]                       τe → 2.36 [s]
-ne_ped → 6.86e+19 [m⁻³]                &lt;P&gt; → 0.205 [MPa]                      τe_exp → 1.84 [s]
-ne_line → 8.12e+19 [m⁻³]               P0/&lt;P&gt; → 2.29                          H98y2 → 0.853
-&lt;ne&gt; → 7.5e+19 [m⁻³]                   βn → 1.05                              H98y2_exp → 0.789
-ne0/&lt;ne&gt; → 1.18                        βn_th → 1.02                           Hds03 → 0.636
+ne0 → 8.87e+19 [m⁻³]                   P0 → 0.468 [MPa]                       τe → 2.36 [s]
+ne_ped → 6.86e+19 [m⁻³]                &lt;P&gt; → 0.204 [MPa]                      τe_exp → 1.84 [s]
+ne_line → 8.12e+19 [m⁻³]               P0/&lt;P&gt; → 2.29                          H98y2 → 0.851
+&lt;ne&gt; → 7.5e+19 [m⁻³]                   βn → 1.05                              H98y2_exp → 0.787
+ne0/&lt;ne&gt; → 1.18                        βn_th → 1.01                           Hds03 → 0.635
 fGW → 0.816                                                                   Hds03_exp → 0.567
-zeff_ped → 2                                                                  τα_thermalization → 0.758 [s]
-&lt;zeff&gt; → 2                                                                    τα_slowing_down → 0.762 [s]
+zeff_ped → 2                                                                  τα_thermalization → 0.754 [s]
+&lt;zeff&gt; → 2                                                                    τα_slowing_down → 0.756 [s]
 impurities → DT Ne20 He4
 
 SOURCES                                EXHAUST                                CURRENTS
 ───────────────────────────────────    ───────────────────────────────────    ───────────────────────────────────
 Pec → 50 [MW]                          Psol → 115 [MW]                        ip_bs_aux_ohm → 13 [MA]
 rho0_ec → 0.52 [MW]                    PLH → 110 [MW]                         ip_ni → 5.95 [MA]
-Pnbi → NaN [MW]                        PLH_FUSE → 140 [MW]                    ip_bs → 3.12 [MA]
+Pnbi → NaN [MW]                        PLH_FUSE → 140 [MW]                    ip_bs → 3.13 [MA]
 Enbi1 → NaN [MeV]                      PLH_Martin → 140 [MW]                  ip_aux → 2.83 [MA]
-Pic → 50 [MW]                          PLH_DeLucca → 274 [MW]                 ip_ohm → 7.08 [MA]
+Pic → 50 [MW]                          PLH_DeLucca → 274 [MW]                 ip_ohm → 7.07 [MA]
 Plh → NaN [MW]                         Bpol_omp → 1.06 [T]                    ejima → 0.4
 Paux_tot → 100 [MW]                    λq → 0.761 [mm]                        flattop → 0.7 [Hours]
-Pα → 47.4 [MW]                         qpol → 2.84e+03 [MW/m²]
-Pohm → 0.602 [MW]                      qpar → 1.62e+04 [MW/m²]
-Pheat → 148 [MW]                       P/R0 → 17.7 [MW/m]
-Prad_tot → -33 [MW]                    PB/R0 → 138 [MW T/m]
+Pα → 47 [MW]                           qpol → 2.83e+03 [MW/m²]
+Pohm → 0.604 [MW]                      qpar → 1.62e+04 [MW/m²]
+Pheat → 148 [MW]                       P/R0 → 17.6 [MW/m]
+Prad_tot → -32.9 [MW]                  PB/R0 → 138 [MW T/m]
                                        PBp/R0 → 14 [MW T/m]
-                                       PBϵ/R0q95 → 6.84 [MW T/m]
-                                       neutrons_peak → 0.299 [MW/m²]
+                                       PBϵ/R0q95 → 6.83 [MW T/m]
+                                       neutrons_peak → 0.295 [MW/m²]
 
 BOP                                    BUILD                                  COSTING
 ───────────────────────────────────    ───────────────────────────────────    ───────────────────────────────────
-Pfusion → 237 [MW]                     PF_material → nb3sn                    capital_cost → 5.25 [$B]
-Qfusion → 2.37                         TF_material → nb3sn_kdemo              levelized_CoE → Inf [$/kWh]
-thermal_cycle_type → rankine           OH_material → nb3sn                    TF_of_total → 19.9 [%]
-thermal_efficiency_plant → 39.5 [%]    TF_max_b → 15.4 [T]                    BOP_of_total → 5.73 [%]
-thermal_efficiency_cycle → NaN [%]     OH_max_b → 15.5 [T]                    blanket_of_total → 23.2 [%]
-power_electric_generated → 107 [MW]    TF_j_margin → 4.54                     cryostat_of_total → 3.89 [%]
-Pelectric_net → -38 [MW]               OH_j_margin → 1.4
-Qplant → 0.738                         TF_stress_margin → 3.12
-TBR → 1.1                              OH_stress_margin → 1.2
+Pfusion → 235 [MW]                     PF_material → nb3sn                    capital_cost → 5.28 [$B]
+Qfusion → 2.35                         TF_material → nb3sn_kdemo              levelized_CoE → Inf [$/kWh]
+thermal_cycle_type → rankine           OH_material → nb3sn                    TF_of_total → 20.7 [%]
+thermal_efficiency_plant → 39.5 [%]    TF_max_b → 15.4 [T]                    BOP_of_total → 5.69 [%]
+thermal_efficiency_cycle → NaN [%]     OH_max_b → 15.2 [T]                    blanket_of_total → 22.8 [%]
+power_electric_generated → 107 [MW]    TF_j_margin → 4.95                     cryostat_of_total → 3.86 [%]
+Pelectric_net → -38.3 [MW]             OH_j_margin → 1.41
+Qplant → 0.736                         TF_stress_margin → 3.08
+TBR → 1.1                              OH_stress_margin → 1.35
 
 @ time = 0.0 [s]
 ​
@@ -528,55 +528,55 @@ filename = joinpath(tutorial_temp_dir, &quot;$(ini.general.casename).pdf&quot;)
 display(filename)
 FUSE.digest(dd)#, filename)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">GEOMETRY                               EQUILIBRIUM                            TEMPERATURES
 ───────────────────────────────────    ───────────────────────────────────    ───────────────────────────────────
-R0 → 6.5 [m]                           B0 → 7.8 [T]                           Te0 → 15.3 [keV]
+R0 → 6.5 [m]                           B0 → 7.8 [T]                           Te0 → 15.2 [keV]
 a → 2.01 [m]                           ip → 12.6 [MA]                         Ti0 → 16.1 [keV]
-1/ϵ → 3.24                             q95 → 6.23                             &lt;Te&gt; → 8.5 [keV]
-κ → 2                                  &lt;Bpol&gt; → 0.793 [T]                     &lt;Ti&gt; → 7.69 [keV]
-δ → 0.588                              βpol_MHD → 0.777                       Te0/&lt;Te&gt; → 1.8
-ζ → -0.0136                            βtor_MHD → 0.00846                     Ti0/&lt;Ti&gt; → 2.1
-Volume → 917 [m³]                      βn_MHD → 1.04
+1/ϵ → 3.24                             q95 → 6.23                             &lt;Te&gt; → 8.48 [keV]
+κ → 2                                  &lt;Bpol&gt; → 0.793 [T]                     &lt;Ti&gt; → 7.66 [keV]
+δ → 0.588                              βpol_MHD → 0.774                       Te0/&lt;Te&gt; → 1.79
+ζ → -0.0136                            βtor_MHD → 0.00844                     Ti0/&lt;Ti&gt; → 2.1
+Volume → 917 [m³]                      βn_MHD → 1.03
 Surface → 753 [m²]
 
 DENSITIES                              PRESSURES                              TRANSPORT
 ───────────────────────────────────    ───────────────────────────────────    ───────────────────────────────────
-ne0 → 8.87e+19 [m⁻³]                   P0 → 0.471 [MPa]                       τe → 2.36 [s]
-ne_ped → 6.86e+19 [m⁻³]                &lt;P&gt; → 0.205 [MPa]                      τe_exp → 1.84 [s]
-ne_line → 8.12e+19 [m⁻³]               P0/&lt;P&gt; → 2.29                          H98y2 → 0.853
-&lt;ne&gt; → 7.5e+19 [m⁻³]                   βn → 1.05                              H98y2_exp → 0.789
-ne0/&lt;ne&gt; → 1.18                        βn_th → 1.02                           Hds03 → 0.636
+ne0 → 8.87e+19 [m⁻³]                   P0 → 0.468 [MPa]                       τe → 2.36 [s]
+ne_ped → 6.86e+19 [m⁻³]                &lt;P&gt; → 0.204 [MPa]                      τe_exp → 1.84 [s]
+ne_line → 8.12e+19 [m⁻³]               P0/&lt;P&gt; → 2.29                          H98y2 → 0.851
+&lt;ne&gt; → 7.5e+19 [m⁻³]                   βn → 1.05                              H98y2_exp → 0.787
+ne0/&lt;ne&gt; → 1.18                        βn_th → 1.01                           Hds03 → 0.635
 fGW → 0.816                                                                   Hds03_exp → 0.567
-zeff_ped → 2                                                                  τα_thermalization → 0.758 [s]
-&lt;zeff&gt; → 2                                                                    τα_slowing_down → 0.762 [s]
+zeff_ped → 2                                                                  τα_thermalization → 0.754 [s]
+&lt;zeff&gt; → 2                                                                    τα_slowing_down → 0.756 [s]
 impurities → DT Ne20 He4
 
 SOURCES                                EXHAUST                                CURRENTS
 ───────────────────────────────────    ───────────────────────────────────    ───────────────────────────────────
 Pec → 50 [MW]                          Psol → 115 [MW]                        ip_bs_aux_ohm → 13 [MA]
 rho0_ec → 0.52 [MW]                    PLH → 110 [MW]                         ip_ni → 5.95 [MA]
-Pnbi → NaN [MW]                        PLH_FUSE → 140 [MW]                    ip_bs → 3.12 [MA]
+Pnbi → NaN [MW]                        PLH_FUSE → 140 [MW]                    ip_bs → 3.13 [MA]
 Enbi1 → NaN [MeV]                      PLH_Martin → 140 [MW]                  ip_aux → 2.83 [MA]
-Pic → 50 [MW]                          PLH_DeLucca → 274 [MW]                 ip_ohm → 7.08 [MA]
+Pic → 50 [MW]                          PLH_DeLucca → 274 [MW]                 ip_ohm → 7.07 [MA]
 Plh → NaN [MW]                         Bpol_omp → 1.06 [T]                    ejima → 0.4
 Paux_tot → 100 [MW]                    λq → 0.761 [mm]                        flattop → 0.7 [Hours]
-Pα → 47.4 [MW]                         qpol → 2.84e+03 [MW/m²]
-Pohm → 0.602 [MW]                      qpar → 1.62e+04 [MW/m²]
-Pheat → 148 [MW]                       P/R0 → 17.7 [MW/m]
-Prad_tot → -33 [MW]                    PB/R0 → 138 [MW T/m]
+Pα → 47 [MW]                           qpol → 2.83e+03 [MW/m²]
+Pohm → 0.604 [MW]                      qpar → 1.62e+04 [MW/m²]
+Pheat → 148 [MW]                       P/R0 → 17.6 [MW/m]
+Prad_tot → -32.9 [MW]                  PB/R0 → 138 [MW T/m]
                                        PBp/R0 → 14 [MW T/m]
-                                       PBϵ/R0q95 → 6.84 [MW T/m]
-                                       neutrons_peak → 0.299 [MW/m²]
+                                       PBϵ/R0q95 → 6.83 [MW T/m]
+                                       neutrons_peak → 0.295 [MW/m²]
 
 BOP                                    BUILD                                  COSTING
 ───────────────────────────────────    ───────────────────────────────────    ───────────────────────────────────
-Pfusion → 237 [MW]                     PF_material → nb3sn                    capital_cost → 5.25 [$B]
-Qfusion → 2.37                         TF_material → nb3sn_kdemo              levelized_CoE → Inf [$/kWh]
-thermal_cycle_type → rankine           OH_material → nb3sn                    TF_of_total → 19.9 [%]
-thermal_efficiency_plant → 39.5 [%]    TF_max_b → 15.4 [T]                    BOP_of_total → 5.73 [%]
-thermal_efficiency_cycle → NaN [%]     OH_max_b → 15.5 [T]                    blanket_of_total → 23.2 [%]
-power_electric_generated → 107 [MW]    TF_j_margin → 4.54                     cryostat_of_total → 3.89 [%]
-Pelectric_net → -38 [MW]               OH_j_margin → 1.4
-Qplant → 0.738                         TF_stress_margin → 3.12
-TBR → 1.1                              OH_stress_margin → 1.2
+Pfusion → 235 [MW]                     PF_material → nb3sn                    capital_cost → 5.28 [$B]
+Qfusion → 2.35                         TF_material → nb3sn_kdemo              levelized_CoE → Inf [$/kWh]
+thermal_cycle_type → rankine           OH_material → nb3sn                    TF_of_total → 20.7 [%]
+thermal_efficiency_plant → 39.5 [%]    TF_max_b → 15.4 [T]                    BOP_of_total → 5.69 [%]
+thermal_efficiency_cycle → NaN [%]     OH_max_b → 15.2 [T]                    blanket_of_total → 22.8 [%]
+power_electric_generated → 107 [MW]    TF_j_margin → 4.95                     cryostat_of_total → 3.86 [%]
+Pelectric_net → -38.3 [MW]             OH_j_margin → 1.41
+Qplant → 0.736                         TF_stress_margin → 3.08
+TBR → 1.1                              OH_stress_margin → 1.35
 
 @ time = 0.0 [s]
 ​
@@ -606,4 +606,4 @@ TBR → 1.1                              OH_stress_margin → 1.2
 ​
 ​
 ​
-​</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="pubs.html">« References</a><a class="docs-footer-nextpage" href="examples.html">Examples »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Friday 11 December 2026 02:48">Friday 11 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+​</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="pubs.html">« References</a><a class="docs-footer-nextpage" href="examples.html">Examples »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Saturday 12 December 2026 02:58">Saturday 12 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
