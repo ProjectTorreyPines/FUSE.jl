@@ -40,12 +40,14 @@ end
 mutable struct ActorGPEC{D,P} <: AbstractActor{D,P}
     dd::IMAS.dd{D}
     par::OverrideParameters{P,FUSEparameters__ActorGPEC{P}}
+    ffs::Any             # GPEC force-free-states result (energies, rational surfaces, Δ′), kept for post-processing
+    local_stability::Any # GPEC Mercier/ballooning result when `local_stability_flag` is set
 end
 
 function ActorGPEC(dd::IMAS.dd{D}, par::FUSEparameters__ActorGPEC{P}; kw...) where {D<:Real,P<:Real}
     logging_actor_init(ActorGPEC)
     par = OverrideParameters(par; kw...)
-    return ActorGPEC{D,P}(dd, par)
+    return ActorGPEC{D,P}(dd, par, nothing, nothing)
 end
 
 """
