@@ -5,7 +5,8 @@ using MARS: MARSnamelist, MarsOverrides, MarsModeStructure, MarsOutputs,
     read_MARS_eigenfunction, fix_axis_regularity!, read_MARS_geometry, mars_flux_surface_RZ,
     parse_MARS_results, check_MARS_convergence, check_MARS_finished, julia_grep,
     read_OUTVMAR, read_OUTRMAR_header, coil_feed_params, fit_coil_surface,
-    calculate_MARS_coil_current
+    calculate_MARS_coil_current, read_MARS_iteration_history, read_MARS_inversion_error,
+    find_eigenvalue_plateau, mode_edge_metrics
 
 """
 MARS FEEDBACK `INCFEED` for each `par.feedback` mode (MARS manual Table 9). `INCFEED=0` makes
@@ -121,6 +122,35 @@ Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor
         "CPLACE=0.95,0.99,1.0, CWIDTH=0.1,0.02,0.05\"). Comma-separated `NAME=value` items; array values " *
         "are comma-separated too. Appended after RELAX, so a RELAX given here wins."; default="")
     run_MHD::Entry{Bool} = Entry{Bool}("-", "Whether to run MARS-Q MHD code"; default=true)  
+    eigenvalue_search::Switch{Symbol} = Switch{Symbol}([:single, :most_unstable], "-",
+        "How the MARS eigenvalue is obtained. :single runs MARS once at the shift growth_rate_guess and " *
+        "reports the eigenvalue its inverse iteration ends on, converged or not. :most_unstable searches " *
+        "for the most unstable ideal-MHD mode of the run's n (see search_most_unstable!): MARS at the real " *
+        "shift growth_rate_guess[1], accepting a converged or plateaued eigenvalue (a plateau that drifted " *
+        "off is polished by rerunning at its value), then a rerun at search_shift_factor·γ to certify a mode " *
+        "found near the shift, or at search_shift_weak when none was found. The result is in actor.search; " *
+        "dd.mhd_linear gets the accepted mode, and no growth rate when no mode is found. It relies on " *
+        "static ideal MHD (unstable modes real, stable spectrum imaginary); with flow or resistivity it only " *
+        "returns the eigenvalue nearest the shift"; default=:single)
+    search_shift_weak::Entry{Float64} = Entry{Float64}("-",
+        "eigenvalue_search=:most_unstable: real shift of the rerun that looks for a weak mode when the first " *
+        "shift finds none"; default=0.04)
+    search_shift_factor::Entry{Float64} = Entry{Float64}("-",
+        "eigenvalue_search=:most_unstable: a mode with γ > 0.8·shift is rerun at search_shift_factor·γ, so " *
+        "that no other unstable eigenvalue can lie above it"; default=2.5)
+    search_psin_core::Entry{Float64} = Entry{Float64}("-",
+        "eigenvalue_search=:most_unstable: a mode whose Σ_m|ξ¹_m|² peaks inside ψN = search_psin_core is " *
+        "reported as core_dominated (and not re-shifted)"; default=0.5)
+    search_psin_edge::Entry{Float64} = Entry{Float64}("-",
+        "eigenvalue_search=:most_unstable: actor.search.edge_fraction is the share of Σ_m|ξ¹_m|² beyond " *
+        "ψN = search_psin_edge"; default=0.8)
+    m_max_margin::Entry{Int} = Entry{Int}("-",
+        "When set, MARS's upper poloidal harmonic M2 = ⌈|n|·q_max⌉ + m_max_margin, with q_max of the " *
+        "equilibrium MARS runs on (after CHEASE), instead of the namelist M2")
+    chease_nchi_per_m::Entry{Int} = Entry{Int}("-",
+        "When set, CHEASE NCHI is raised to at least chease_nchi_per_m·(M2+2) (rounded up to a multiple " *
+        "of 4), with M2 estimated from the q of dd before CHEASE (m_max_margin rule if set, else the " *
+        "namelist M2). 4 resolves the highest harmonic well; CHEASE's compiled NPCHI caps NCHI")
     run_mode::Switch{Symbol} = Switch{Symbol}([:local, :batch], "-", "Whether to run MARS locally or submit to batch system"; default=:local)
     mars_coord::Switch{Symbol} = Switch{Symbol}([:normal, :transfer], "-", "Whether to run on the CHEASE coords or transfer to a geometric poloidal angle based coord. system"; default=:normal)
     batch_submit_cmd::Entry{String} = Entry{String}("-", "Batch submission command used when run_mode=:batch"; default="sbatch")
@@ -138,6 +168,7 @@ mutable struct ActorMars{D,P} <: SingleAbstractActor{D,P}
     chease_inputs::Union{Nothing,CHEASE.CHEASEnamelist}
     mars_inputs::Union{Nothing,MARSnamelist}
     mars_outputs::Union{Nothing,MarsOutputs}
+    search::Union{Nothing,NamedTuple}
 
     function ActorMars(
         dd::IMAS.DD{D}, 
@@ -207,7 +238,7 @@ mutable struct ActorMars{D,P} <: SingleAbstractActor{D,P}
         # ------------------------- 
         # Final actor construction
         # -------------------------
-        return new{D,P}(dd, par, nl, mars_nl, nothing)
+        return new{D,P}(dd, par, nl, mars_nl, nothing, nothing)
     end
 end
 
@@ -272,9 +303,23 @@ function _step(actor::ActorMars)
     par.save_dir = run_dir
     @info "ActorMars running in $run_dir"
 
+    # The working directory is process-global, so concurrent ActorMars calls (several tasks in
+    # one Julia process) serialize their cd'd Julia file I/O on MARS_CWD_LOCK and release it
+    # only while CHEASE/MARS run (run_released!), so the external codes still overlap.
+    # A single call never contends for the lock and behaves exactly as before.
+    lock(MARS_CWD_LOCK)
     old_dir = pwd()
+    task_local_storage(:mars_dirs, (run_dir, old_dir))
     try
         cd(run_dir)
+
+        # poloidal resolution rules, from the q of dd before CHEASE
+        if !ismissing(par, :chease_nchi_per_m) && !isempty(dd.equilibrium.time_slice)
+            n_tor = abs(mars_namelist.BASIC.RNTOR)
+            m2 = ismissing(par, :m_max_margin) ? mars_namelist.BASIC.M2 :
+                 ceil(Int, n_tor * maximum(abs, dd.equilibrium.time_slice[].profiles_1d.q)) + par.m_max_margin
+            chease_namelist.NCHI = max(chease_namelist.NCHI, 4 * cld(par.chease_nchi_per_m * (m2 + 2), 4))
+        end
 
         #run equilibrium solver to generate initial conditions for MARS
         if par.run_equilibrium
@@ -289,11 +334,21 @@ function _step(actor::ActorMars)
 
         # run MARS
         if par.run_MHD
-            actor.mars_outputs = run_MARS(dd, par, mars_namelist)
+            if !ismissing(par, :m_max_margin)
+                n_tor = abs(mars_namelist.BASIC.RNTOR)
+                mars_namelist.BASIC.M2 = ceil(Int, n_tor * maximum(abs, dd.equilibrium.time_slice[].profiles_1d.q)) + par.m_max_margin
+            end
+            if par.eigenvalue_search == :most_unstable
+                actor.mars_outputs, actor.search = search_most_unstable!(dd, par, mars_namelist)
+            else
+                actor.mars_outputs = run_MARS(dd, par, mars_namelist)
+            end
         end
 
     finally
         cd(old_dir)
+        delete!(task_local_storage(), :mars_dirs)
+        unlock(MARS_CWD_LOCK)
     end
 
     # single display of the finished before/after figure (cf. ActorStationaryPlasma)
@@ -482,9 +537,13 @@ function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
     # One shared handle for stdout and stderr: passing the same file NAME to both opens it twice
     # with independent offsets, and stderr then overwrites the start of the stdout log.
     ok = open("log_chease", "w") do log
-        success(pipeline(`$(chease_exec)`, stdin="datain", stdout=log, stderr=log))
+        run_released!(pipeline(`$(chease_exec)`, stdin="datain", stdout=log, stderr=log))
     end
     ok || error("CHEASE failed — see log_chease")
+    # CHEASE reports an input above a compiled array size (e.g. NCHI > NPCHI) with RECOMPILE and
+    # carries on with a truncated mesh
+    any(contains("RECOMPILE"), eachline("log_chease")) &&
+        error("CHEASE hit a compiled array limit (NCHI=$(chease_namelist.NCHI), NPSI=$(chease_namelist.NPSI)) — see log_chease")
     # Stale OUT*MAR were removed above and CHEASE opens them STATUS='NEW', so they exist only if
     # this run got that far; a CHEASE that dies part-way still leaves most of log_chease behind.
     isfile("OUTRMAR") && isfile("OUTVMAR") || error("CHEASE did not produce OUTRMAR/OUTVMAR — see log_chease")
@@ -581,7 +640,7 @@ function run_MARS(dd::IMAS.DD, par, mars_namelist)
         @info "Running MARS interactively with command: $run_cmd"
         # one shared handle for stdout and stderr (see run_CHEASE)
         ok = open("log_mars", "w") do log
-            success(pipeline(run_cmd, stdout=log, stderr=log))
+            run_released!(pipeline(run_cmd, stdout=log, stderr=log))
         end
     else
         error("Unknown run mode: $(par.run_mode). Supported modes are :local and :batch.")
@@ -651,7 +710,10 @@ function run_MARS(dd::IMAS.DD, par, mars_namelist)
         @info "XPLASMA.OUT and/or RMZM_F.OUT not found; mode structure will not be stored in dd."
     end
 
-    return MarsOutputs(n_tor, iter, growth, freq, ideal, mode)
+    # NITMAX iterations means MARS's own convergence test never passed (iter = -1: no eigenvalue)
+    converged = 0 <= iter < mars_namelist.BASIC.NITMAX
+    λ, d = read_MARS_iteration_history("log_mars")
+    return MarsOutputs(n_tor, iter, growth, freq, ideal, mode, converged, λ, d, read_MARS_inversion_error("log_mars"))
 end
 
 
@@ -1285,6 +1347,124 @@ function configure_feedback!(mars_namelist, dd::IMAS.DD, par)
     return ifeed
 end
 
+
+"""
+    search_most_unstable!(dd::IMAS.DD, par, mars_namelist) -> (mars_outputs, search)
+
+Most unstable ideal-MHD mode of the namelist's toroidal mode number, by repeated
+[`run_MARS`](@ref) calls in the current (ActorMars run) directory, at the real shifts set
+through `par.growth_rate_guess` (left at the shift of the accepted run).
+
+In static ideal MHD the stable spectrum is imaginary and unstable modes are real, so with a
+real shift σ above the largest growth rate the most unstable mode is the eigenvalue nearest σ.
+
+ 1. MARS at `σ = growth_rate_guess[1]`. The eigenvalue is accepted when MARS converges, or when
+    its iteration history has a plateau ([`MARS.find_eigenvalue_plateau`](@ref)): MARS's own
+    test (every eigenvector component within 1e-7) is very strict. A plateau followed by drift
+    is polished by rerunning at the plateau value.
+ 2. An accepted mode with `γ > 0.8σ` that is not core-localized is rerun at
+    `search_shift_factor·γ`, so that it is certifiably the most unstable. Nothing accepted:
+    rerun at `search_shift_weak`; still nothing means no unstable mode was found.
+
+Returns the `MarsOutputs` of the accepted run, with `growthrate`/`frequency` set to the accepted
+eigenvalue (the plateau value for a plateau; NaN, and no mode structure, when no mode was found),
+and a named tuple with `status` (`converged`, `plateau`, `polished`, `core_dominated` (the mode
+peaks inside ψN = `search_psin_core`; reported, not discarded), `stable` or `nan`), `gamma`,
+`omega`, `sigma` (shift of the accepted run), `iters`, `gamma_certified_below` (no other
+eigenvalue in `(γ, 2σ-γ)`), `gamma_upper` (`stable`: no unstable eigenvalue above it, from the
+closest approach of the iteration), `edge_fraction`, `psin_peak`, `core` and `n_mars_runs`.
+The `*.OUT` files left in the run directory are those of the last MARS run.
+"""
+function search_most_unstable!(dd::IMAS.DD, par, mars_namelist)
+    b = mars_namelist.BASIC
+    (b.ETA != 0 || b.ROTE != 0 || b.IVISC != 0) &&
+        @warn "eigenvalue_search=:most_unstable assumes static ideal MHD (ETA=0, ROTE=0, IVISC=0); with " *
+              "ETA=$(b.ETA), ROTE=$(b.ROTE), IVISC=$(b.IVISC) it only finds the eigenvalue nearest each shift"
+    σ_start = real(par.growth_rate_guess[1])
+    runs = 0
+
+    function solve(σ)
+        par.growth_rate_guess = [σ, 0.0]
+        runs += 1
+        return run_MARS(dd, par, mars_namelist)
+    end
+    # one shift: accept a converged or plateaued eigenvalue, polishing a plateau that drifted off
+    function solve_at(σ)
+        out = solve(σ)
+        λ, d = out.eigenvalue_history, out.shift_distance_history
+        dmin = isempty(d) ? NaN : minimum(filter(isfinite, d[max(1, end ÷ 2):end]); init=Inf)
+        pl = find_eigenvalue_plateau(λ)
+        if out.converged
+            return (; status="converged", γ=out.growthrate, ω=out.frequency, out, σ, dmin)
+        elseif pl !== nothing && pl.hi >= length(λ) - 1
+            return (; status="plateau", γ=pl.value, ω=imag(λ[end]), out, σ, dmin)
+        elseif pl !== nothing
+            out2 = solve(pl.value)
+            return (; status=(out2.converged ? "polished" : "plateau_unpolished"),
+                γ=(out2.converged ? out2.growthrate : pl.value), ω=out2.frequency, out=out2, σ, dmin)
+        else
+            return (; status="no_plateau", γ=NaN, ω=NaN, out, σ, dmin)
+        end
+    end
+    accepted(s) = s.status in ("converged", "plateau", "polished")
+    metrics(s) = s.out.mode === nothing ? (NaN, NaN) : mode_edge_metrics(s.out.mode; psin_edge=par.search_psin_edge)
+
+    s = solve_at(σ_start)
+    γup = NaN
+    if accepted(s) && isfinite(s.γ) && !(metrics(s)[2] < par.search_psin_core) && s.γ > 0.8 * s.σ
+        s2 = solve_at(par.search_shift_factor * s.γ)
+        accepted(s2) && (s = s2)
+    elseif !accepted(s)
+        s2 = solve_at(par.search_shift_weak)
+        γup = min(σ_start - s.dmin, accepted(s2) ? Inf : par.search_shift_weak - s2.dmin)
+        s = s2
+    end
+
+    out = s.out
+    status, γ, ω, fedge, ψpk, γcert = s.status, s.γ, s.ω, NaN, NaN, NaN
+    if accepted(s) && isfinite(γ)
+        γ < s.σ && (γcert = 2s.σ - γ)
+        fedge, ψpk = metrics(s)
+        ψpk < par.search_psin_core && (status = "core_dominated")
+    else
+        status = accepted(s) ? "nan" : "stable"
+        isnan(γup) && status == "stable" && (γup = s.σ - s.dmin)
+        γ = ω = NaN
+        out.mode = nothing
+    end
+    out.growthrate, out.frequency = γ, ω
+    par.growth_rate_guess = [s.σ, 0.0]
+    @info "MARS most unstable n=$(round(Int, abs(b.RNTOR))) mode: $status, γτ_A = $γ ($runs MARS runs)"
+    return out, (status=status, gamma=γ, omega=ω, sigma=s.σ, iters=out.iterations, gamma_certified_below=γcert,
+        gamma_upper=γup, edge_fraction=fedge, psin_peak=ψpk, core=(status == "core_dominated"), n_mars_runs=runs)
+end
+
+"Serializes the cd'd part of concurrent ActorMars calls (see `_step(::ActorMars)`)."
+const MARS_CWD_LOCK = ReentrantLock()
+
+"""
+    run_released!(cmd) -> Bool
+
+Start `cmd` from the current directory (the ActorMars run directory), then give the working
+directory and `MARS_CWD_LOCK` back to other tasks while it runs, and take both back before
+returning, so the caller's relative-path I/O after the run still sees its own directory.
+Outside an ActorMars step (no `:mars_dirs` in task-local storage) this is `success(cmd)`.
+"""
+function run_released!(cmd)
+    dirs = get(task_local_storage(), :mars_dirs, nothing)
+    dirs === nothing && return success(cmd)
+    run_dir, home = dirs
+    proc = Base.run(cmd; wait=false)  # the child inherits run_dir as its working directory
+    cd(home)
+    unlock(MARS_CWD_LOCK)
+    try
+        Base.wait(proc)
+    finally
+        lock(MARS_CWD_LOCK)
+        cd(run_dir)
+    end
+    return success(proc)
+end
 
 function run_batch_mars(mars_exec, par, nprocs)
 
