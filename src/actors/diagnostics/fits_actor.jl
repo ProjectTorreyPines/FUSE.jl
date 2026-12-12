@@ -15,10 +15,12 @@ mutable struct ActorFitProfiles{D,P} <: CompoundAbstractActor{D,P}
     dd::IMAS.DD{D}
     par::OverrideParameters{P,FUSEparameters__ActorFitProfiles{P}}
     act::ParametersAllActors{P}
-    function ActorFitProfiles(dd::IMAS.DD{D}, par::FUSEparameters__ActorFitProfiles{P}, act::ParametersAllActors{P}; kw...) where {D<:Real,P<:Real}
+    bad_time_slices::Union{Nothing,BadTimeSlices}
+    function ActorFitProfiles(dd::IMAS.DD{D}, par::FUSEparameters__ActorFitProfiles{P}, act::ParametersAllActors{P};
+        bad_time_slices::Union{Nothing,BadTimeSlices}=nothing, kw...) where {D<:Real,P<:Real}
         logging_actor_init(ActorFitProfiles)
         par = OverrideParameters(par; kw...)
-        return new{D,P}(dd, par, act)
+        return new{D,P}(dd, par, act, bad_time_slices)
     end
 end
 
@@ -36,6 +38,9 @@ This actor performs several key operations:
   - Enforces quasi-neutrality and provides smooth, consistent profiles on a common radial grid
 
 The resulting fitted profiles are stored in `dd.core_profiles.profiles_1d[]` and provide the foundation for physics modeling.
+
+With `bad_time_slices` ([`BadTimeSlices`](@ref)), a calibration time the interferometer chords cannot be traced
+through is left out of the Thomson-interferometer calibration and recorded, instead of failing the fit.
 """
 function ActorFitProfiles(dd::IMAS.DD, act::ParametersAllActors; kw...)
     actor = ActorFitProfiles(dd, act.ActorFitProfiles, act; kw...)
@@ -133,25 +138,44 @@ function _step(actor::ActorFitProfiles{D,P}) where {D<:Real,P<:Real}
             push!(chρs, ρ)
             push!(nes, data)
         end
+        # the times the calibration uses get names of their own: reassigning the arrays above would box them in `cost`
+        usable = fill(true, length(interferometer_calibration_times))
+        if actor.bad_time_slices !== nothing
+            map!(usable, eachindex(interferometer_calibration_times)) do kt
+                eqt = dd.equilibrium.time_slice[interferometer_calibration_times[kt]]
+                index = sortperm(chρs[kt])
+                try
+                    foreach(ch -> IMAS.line_average(eqt, nes[kt][index], chρs[kt][index], ch.line_of_sight; n_points), dd.interferometer.channel)
+                    return true
+                catch e
+                    slice_failure(e) || rethrow()
+                    log_slice_failure("interferometer calibration failed at $(interferometer_calibration_times[kt]) s", e, catch_backtrace())
+                    record!(actor.bad_time_slices, interferometer_calibration_times[kt], "interferometer calibration", e, "not used for the calibration")
+                    return false
+                end
+            end
+        end
+        calibration_times, calibration_nes, calibration_chρs = interferometer_calibration_times[usable], nes[usable], chρs[usable]
+        calibration_experiments = [experiment[usable] for experiment in experiments]
 
         # optimization scales density for groups of thomson scattering channels
         function cost(scales0)
             scales = 1.0 .+ scales0
-            data = deepcopy(nes)
+            data = deepcopy(calibration_nes)
             c_simulated = Float64[]
             c_continuity = Float64[]
-            for (kt, time0) in enumerate(interferometer_calibration_times)
+            for (kt, time0) in enumerate(calibration_times)
                 for (kch, subsystem) in enumerate(keys(ts_subsystems_mapper))
                     data[kt][ts_subsystems_mapper[subsystem]] .*= scales[kch]
                 end
                 eqt = dd.equilibrium.time_slice[time0]
-                index = sortperm(chρs[kt])
+                index = sortperm(calibration_chρs[kt])
 
                 # synthetic line average density from Thomson should match measured one from interferometer
                 for (kch, ch) in enumerate(dd.interferometer.channel)
-                    density_thermal = IMAS.line_average(eqt, data[kt][index], chρs[kt][index], ch.line_of_sight; n_points)
+                    density_thermal = IMAS.line_average(eqt, data[kt][index], calibration_chρs[kt][index], ch.line_of_sight; n_points)
                     simulation = density_thermal.line_average
-                    push!(c_simulated, norm((experiments[kch][kt] .- simulation) ./ experiments[kch][kt]))
+                    push!(c_simulated, norm((calibration_experiments[kch][kt] .- simulation) ./ calibration_experiments[kch][kt]))
                 end
 
                 # profiles continuity: we want to minimize jumps in the profile
@@ -266,9 +290,13 @@ function _step(actor::ActorFitProfiles{D,P}) where {D<:Real,P<:Real}
         cp1d = dd.core_profiles.profiles_1d[k]
         data = itp_ωtor(rho_tor_norm12, range(time0, time0, length(rho_tor_norm12)); method=m_ωtor)
         ωtor = IMAS.fit1d(rho_tor_norm12, data, rho_tor_norm; smooth1, smooth2).fit
+        # the charge exchange rotation is that of the measured impurity (the same ion as the impurity density above);
+        # the ExB rotation and the rotation of the other ions follow from it by radial force balance
         for ion in cp1d.ion
-            ion.rotation_frequency_tor = ωtor
+            IMAS.unfreeze!(ion, :rotation_frequency_tor)
         end
+        IMAS.unfreeze!(cp1d, :rotation_frequency_tor_sonic)
+        cp1d.ion[2].rotation_frequency_tor = ωtor
     end
 
     # restore the original raw data [still compensated for interferometer!]
@@ -282,7 +310,9 @@ end
 
 function time_basis_average!(experimental_ids::IMAS.IDS, time_basis::Vector{Float64}, time_averaging::Float64)
     tg = IMAS.time_dependent_leaves(experimental_ids)
-    times_coords = Dict{IMAS.IDS,IMAS.Coordinate}()
+    # keyed by identity: IDSs compare by content, so two channels with equal records would share one entry
+    # and one of them would keep its old time base
+    times_coords = IdDict{IMAS.IDS,IMAS.Coordinate}()
     for group in values(tg)
         for leaf in group
             data = IMAS.smooth_by_convolution(leaf.ids, leaf.field, time_basis; window_size=time_averaging)

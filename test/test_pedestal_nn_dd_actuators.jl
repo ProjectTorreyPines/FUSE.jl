@@ -67,6 +67,31 @@ else
         @test live[idx("bt")] && u[idx("bt")] == -2.0f0
         @test live[idx("gasa_cal")] && isapprox(u[idx("gasa_cal")], 10.0; rtol=1e-4)
         @test !live[idx("gasb_cal")]
+        # scheduled gas flows win over the measured valves: a time-dependent simulation trims the valves of
+        # `dd.gas_injection` to its start time, which would hold every flow at its start value
+        dc = dd.pulse_schedule.density_control
+        dc.time = t
+        svalve = resize!(dc.valve, 1)[1]
+        svalve.name = "GASA"
+        svalve.flow_rate.reference = fill(2.0 * FUSE.PA_M3_PER_TORR_L, length(t))
+        us, lives = FUSE.build_fuse29_actuators(nn, dd; source=:dd, time=0.5)
+        @test lives[idx("gasa_cal")] && isapprox(us[idx("gasa_cal")], 2.0; rtol=1e-4)
+        # a scheduled valve without a flow leaves the gas to `dd.gas_injection`
+        empty!(dc.valve)
+        resize!(dc.valve, 1)[1].name = "GASA"
+        ue, _ = FUSE.build_fuse29_actuators(nn, dd; source=:dd, time=0.5)
+        @test isapprox(ue[idx("gasa_cal")], 10.0; rtol=1e-4)
+        # EC power: the launched power in ec_launchers without EC in the pulse schedule, the scheduled power with it
+        @test !live[idx("ech_total")]
+        ecb = resize!(dd.ec_launchers.beam, 1)[1]
+        ecb.power_launched.time = t
+        ecb.power_launched.data = fill(0.5e6, length(t))
+        uc, livec = FUSE.build_fuse29_actuators(nn, dd; source=:dd, time=0.5)
+        @test livec[idx("ech_total")] && isapprox(uc[idx("ech_total")], 0.5; rtol=1e-5)
+        dd.pulse_schedule.ec.time = t
+        resize!(dd.pulse_schedule.ec.beam, 1)[1].power_launched.reference = fill(1.0e6, length(t))
+        uc, livec = FUSE.build_fuse29_actuators(nn, dd; source=:dd, time=0.5)
+        @test livec[idx("ech_total")] && isapprox(uc[idx("ech_total")], 1.0; rtol=1e-5)
         # torque from geometry: 2 P R / v (momentum rate of a beam of power P), v = sqrt(2 E e / m_D); no energy fractions in this dd
         v = sqrt(2 * 80.0e3 * IMAS.mks.e / (2.0 * IMAS.mks.m_u))
         @test live[idx("tinj")] && isapprox(u[idx("tinj")], 2 * 2.0e6 * 1.15 / v; rtol=1e-5)
