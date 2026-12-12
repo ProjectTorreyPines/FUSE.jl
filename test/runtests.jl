@@ -12,7 +12,7 @@ else
         using Pkg
         Pkg.add("ThermalSystemModels")
         using ThermalSystemModels
-        Pkg.add("GeneralizedPerturbedEquilibrium")
+        Pkg.add(url="https://github.com/OpenFUSIONToolkit/GPEC.git", rev="v2.0.1")
         using GeneralizedPerturbedEquilibrium
     end
 
