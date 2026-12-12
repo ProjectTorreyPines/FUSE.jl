@@ -16,7 +16,7 @@
     psiedge::Entry{T} = Entry{T}("-", "Start of the edge δW(ψ) scan over [psiedge, psihigh]; set ≥ psihigh to disable"; default=0.99)
 
     # Grid resolution
-    mpsi::Entry{Int} = Entry{Int}("-", "Number of radial grid points"; default=64)
+    mpsi::Entry{Int} = Entry{Int}("-", "Number of radial grid points; 0 lets GPEC choose a grid packed at the rational surfaces"; default=0)
     mtheta::Entry{Int} = Entry{Int}("-", "Number of poloidal grid points"; default=256)
 
     # Coordinate system
