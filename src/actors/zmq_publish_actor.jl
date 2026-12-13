@@ -88,19 +88,20 @@ end
 
 Send the dd at its global_time, cut down to the fields in `zmq_publish_fields.yaml`.
 Every listed field must have data, or the slice is not sent and the warning names the field.
+The slice is always sent as Float64: from a dd of Dual numbers, the values without the derivatives.
 """
-function publish!(actor::ActorZMQPublish)
+function publish!(actor::ActorZMQPublish{D}) where {D<:Real}
     if actor.socket === nothing
         return actor
     end
     try
-        slice = IMAS.dd()
+        slice = IMAS.dd{D}()
         for path in actor.fields
             IMAS.selective_copy!(actor.dd, slice, path, actor.dd.global_time)
             @assert _has_data(slice, path) "$(IMAS.p2i(path)) is listed in zmq_publish_fields.yaml but the dd has no data for it at t=$(actor.dd.global_time) s"
         end
         io = IOBuffer()
-        Serialization.serialize(io, slice)
+        Serialization.serialize(io, _float_slice(slice))
         ZMQ.send(actor.socket, take!(io))
     catch e
         # the viewers miss a step; the run itself is not worth stopping for them
@@ -138,6 +139,10 @@ function _has_data(ids::IMAS.IDS, path::AbstractVector{<:AbstractString})
     return length(path) == 1 ? IMAS.hasdata(ids, field) : _has_data(getfield(ids, field), @view path[2:end])
 end
 _has_data(ids::IMAS.IDSvector, path::AbstractVector{<:AbstractString}) = any(el -> _has_data(el, @view path[2:end]), ids)
+
+# The readers take a Float64 dd: a slice of Dual numbers is sent as its values.
+_float_slice(slice::IMAS.dd{Float64}) = slice
+_float_slice(slice::IMAS.dd) = IMAS.value_dd(slice)
 
 # The digital twin's runners bind in this port range.
 function _bind_random_port(sock::ZMQ.Socket)
