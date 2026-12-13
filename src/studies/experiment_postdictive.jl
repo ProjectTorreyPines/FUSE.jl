@@ -33,6 +33,11 @@ Base.@kwdef mutable struct FUSEparameters__ParametersStudyPostdictive{T<:Real} <
     qed_δt::Entry{Float64} = Entry{Float64}("s", "ActorQED internal time step (sets ActorQED.Nt per macro step; missing: ActorQED.Nt as is)"; default=missing, check=x -> @assert x > 0 "qed_δt must be > 0")
     qmin_desired::Entry{Float64} = Entry{Float64}("-", "ActorQED and ActorSawteethSource qmin_desired (ActorDynamicPlasma sets ActorQED.qmin_desired to 1.0 if ≤ 0 with evolve_sawteeth and to 0.0 without, and passes it to ActorSawteethSource)"; default=1.0, check=x -> @assert x >= 0 "qmin_desired must be >= 0")
     sawteeth_period::Entry{Float64} = Entry{Float64}("s", "ActorSawteethSource.period: keep flattening this long after the last sawtooth"; default=0.25)
+    # DIII-D IDA-lite kinetic profiles
+    ida_lite_dir::Entry{String} = Entry{String}("-", "Directory of IDA_<shot>_.cdf files replayed instead of the profile fit where they cover (missing: off)"; default=missing)
+    ida_lite_filter_dir::Entry{String} = Entry{String}("-", "Directory of <shot>/ida_lite_filtering_provenance.json, whose bad slices are dropped (missing: none)"; default=missing)
+    ida_lite_allow_zipfit_base::Entry{Bool} = Entry{Bool}("-", "Replay IDA-lite on a shot whose profiles fell back to ZIPFIT (< 5 CER channels) on the ZIPFIT time basis, instead of interpolating them to a slice per step"; default=false)
+    kw_ida_lite::Entry{Dict{Symbol,Any}} = Entry{Dict{Symbol,Any}}("-", "Keyword arguments passed to apply_ida_lite_profiles!"; default=Dict{Symbol,Any}())
     nbi_power_weighted_fractions::Entry{Bool} = Entry{Bool}("-", "DIII-D: beam component fractions power-weighted over the simulated window and used by ActorSimpleNB (sets its power_fractions to :beam_power_fraction; false: per-component maximum over the shot, read by ActorSimpleNB only if that switch is set; other devices: ignored)"; default=true)
     drop_bad_time_slices::Entry{Bool} =
         Entry{Bool}("-", "Drop the experimental time slices that cannot be used, and survive a single failed step of the run, instead of failing the shot " *
@@ -96,9 +101,14 @@ function run_postdictive_case(study::StudyPostdictive, shot::Int; kw_case_parame
     redirect_stdio(stdout=io_out, stderr=io_err) do
         cd(savedir) do
             # these may be unset (missing), which reading them as sty.<name> refuses
-            start_time, end_time, qed_δt = (getproperty(sty, name, missing) for name in (:start_time, :end_time, :qed_δt))
+            start_time, end_time, qed_δt, ida_lite_dir, ida_lite_filter_dir =
+                (getproperty(sty, name, missing) for name in (:start_time, :end_time, :qed_δt, :ida_lite_dir, :ida_lite_filter_dir))
+            ida_lite_path = ismissing(ida_lite_dir) ? missing : ida_lite_file(ida_lite_dir, shot)
+            @assert ida_lite_path !== nothing "no IDA_$(shot)_.cdf in $(ida_lite_dir)"
+            filter_json = ismissing(ida_lite_filter_dir) ? "" : joinpath(ida_lite_filter_dir, string(shot), "ida_lite_filtering_provenance.json")
+            bad_times = isfile(filter_json) ? ida_lite_bad_times(filter_json) : Float64[]
             run_postdictive_case(device, shot; savedir, sty.reconstruction, sty.verbose, start_time, end_time, sty.δt, sty.δt_exact, qed_δt,
-                sty.qmin_desired, sty.sawteeth_period, sty.nbi_power_weighted_fractions, sty.drop_bad_time_slices, act_overrides=study.act, kw_case_parameters)
+                sty.qmin_desired, sty.sawteeth_period, sty.nbi_power_weighted_fractions, sty.drop_bad_time_slices, act_overrides=study.act, ida_lite_path, ida_lite_bad_times=bad_times, sty.ida_lite_allow_zipfit_base, sty.kw_ida_lite, kw_case_parameters)
         end
     end
 end
@@ -143,6 +153,10 @@ function _run_postdictive_case!(
     sawteeth_period::Float64=0.25,
     nbi_power_weighted_fractions::Bool=true,
     act_overrides::Union{Nothing,ParametersAllActors}=nothing,
+    ida_lite_path::Union{String,Missing}=missing,
+    ida_lite_bad_times::AbstractVector{<:Real}=Float64[],
+    ida_lite_allow_zipfit_base::Bool=false,
+    kw_ida_lite::Dict{Symbol,Any}=Dict{Symbol,Any}(),
     bad_time_slices::Union{Nothing,BadTimeSlices}=nothing,
     kw_case_parameters::Dict{Symbol,Any}
 )
@@ -178,11 +192,24 @@ function _run_postdictive_case!(
     end
 
     # the time window and what follows from it, redone if init_dropping_bad_start! moves the start
+    ida = nothing
     function prepare()
-        (; t0, Δt) = time_window()
+        (; t0, Nt, Δt) = time_window()
         if nbi_power_weighted_fractions && device === :D3D
             # also switches ActorSimpleNB to these fractions (study.act, applied later, can still override)
             d3d_nbi_power_weighted_fractions!(ini, act, t0, t0 + Δt)
+        end
+        ida = nothing
+        if !ismissing(ida_lite_path)
+            @assert device === :D3D "IDA-lite profiles are DIII-D only"
+            sim_times = postdictive_instants(t0, Δt, Nt)
+            base = core_profiles_time_base(ini.general.dd.equilibrium.time, ida_lite_time(ida_lite_path), sim_times)
+            # refit as case_parameters did
+            kw_fit = filter(kv -> first(kv) in (:time_averaging, :rho_averaging), kw_case_parameters)
+            reseeded = reseed_core_profiles_time!(ini.general.dd, act, base; interpolate_fallback=!ida_lite_allow_zipfit_base, kw_fit...) > 0
+            # pairing failures are errors on the reseeded basis (kw_ida_lite may override)
+            kw_ida = merge(Dict{Symbol,Any}(:strict_pairing => reseeded), kw_ida_lite)
+            ida = apply_ida_lite_profiles!(ini.general.dd, ida_lite_path; bad_times=ida_lite_bad_times, sim_times=sim_times[1:2:end], kw_ida...)
         end
     end
 
@@ -327,6 +354,12 @@ function _run_postdictive_case!(
             end
         end
 
+        if ida !== nothing
+            open(joinpath(savedir, "ida_provenance.json"), "w") do io
+                JSON.print(io, ida_lite_provenance(ida), 1)
+            end
+        end
+
         open(joinpath(savedir, "step_provenance.json"), "w") do io
             JSON.print(io, Dict("start" => t0, "δt" => Δt / Nt, "Nt" => Nt, "end" => t0 + Δt, "reached" => dd.global_time), 1)
         end
@@ -338,7 +371,7 @@ function _run_postdictive_case!(
         end
     end
 
-    return (; act, t0, Δt, Nt, efit_provenance)
+    return (; act, t0, Δt, Nt, efit_provenance, ida)
 end
 
 function animated_plasma_overview(dd::IMAS.DD, dir::AbstractString, dd1::Union{IMAS.dd,Nothing}=nothing; aggregate_hcd::Bool=true, fps::Int=12)
