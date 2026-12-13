@@ -15,6 +15,7 @@
 # FUSEGUI's test/dd_fields.jl generates; copy it again when that one changes.
 # The digital twin's Omniverse surfaces (DT_models/FuseCenter/surfaces.jl) read
 # only fields this list has too.
+# Left out of the copy: the IC and LH antenna powers and the annulus coil geometry.
 sim:
   # build
   - build.layer[:].outline.r
@@ -104,10 +105,6 @@ sim:
   - equilibrium.time_slice[:].profiles_2d[:].psi
   - equilibrium.time_slice[:].time
 
-  # ic_antennas
-  - ic_antennas.antenna[:].power_launched.data
-  - ic_antennas.antenna[:].power_launched.time
-
   # interferometer
   - interferometer.channel[:].line_of_sight.first_point.phi
   - interferometer.channel[:].line_of_sight.first_point.r
@@ -120,10 +117,6 @@ sim:
   - interferometer.channel[:].line_of_sight.third_point.z
   - interferometer.channel[:].name
 
-  # lh_antennas
-  - lh_antennas.antenna[:].power_launched.data
-  - lh_antennas.antenna[:].power_launched.time
-
   # nbi
   - nbi.unit[:].power_launched.data
   - nbi.unit[:].power_launched.time
@@ -131,10 +124,6 @@ sim:
   # pf_active
   - pf_active.coil[:].current.data
   - pf_active.coil[:].current.time
-  - pf_active.coil[:].element[:].geometry.annulus.r
-  - pf_active.coil[:].element[:].geometry.annulus.radius_inner
-  - pf_active.coil[:].element[:].geometry.annulus.radius_outer
-  - pf_active.coil[:].element[:].geometry.annulus.z
   - pf_active.coil[:].element[:].geometry.geometry_type
   - pf_active.coil[:].element[:].geometry.outline.r
   - pf_active.coil[:].element[:].geometry.outline.z

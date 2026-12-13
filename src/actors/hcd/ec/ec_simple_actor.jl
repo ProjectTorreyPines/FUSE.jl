@@ -76,7 +76,8 @@ function _step(actor::ActorSimpleEC)
         resonance_layer = IMAS.ech_resonance_layer(eqt, IMAS.frequency(ecb))
         angle_pol = @ddtime(ecb.steering_angle_pol)
         angle_tor = @ddtime(ecb.steering_angle_tor)
-        t_intersect = IMAS.toroidal_intersection(resonance_layer.r, resonance_layer.z, launch_r, 0.0, launch_z, angle_pol, angle_tor)
+        # the resonance layer is an open contour line: its two ends must not be joined
+        t_intersect = IMAS.toroidal_intersection(resonance_layer.r, resonance_layer.z, launch_r, 0.0, launch_z, angle_pol, angle_tor; closed=false)
         if isnan(t_intersect)
             @warn "ECH `$(ecb.name)` does not intersect resonance layer: setting power to 0.0"
             t_intersect = 1.0

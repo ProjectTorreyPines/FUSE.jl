@@ -41,8 +41,13 @@ const PEDESTAL_NN_HF_REVISION_ENV = "FUSE_PEDESTAL_NN_HF_REVISION"
 const PEDESTAL_NN_SEED_ENV = "FUSE_PEDESTAL_NN_SEED"
 
 const PEDESTAL_NN_HF_REPO_DEFAULT = "SCS-Lab/FUSE29-Pedestal-model"
-const PEDESTAL_NN_HF_REVISION_DEFAULT = "main"
+# Pinned to the commit that holds the fuse29 bundle: the repository's `main` has moved on to a successor model
+# and no longer serves these files.
+const PEDESTAL_NN_HF_REVISION_DEFAULT = "39d7e43599eeef90cfb0dee1ddfafa6649e21272"
 const PEDESTAL_NN_DEFAULT_SEED = 0
+# default hysteretic H-mode gate of fuse29 (docs/GATING.md, docs/DIGITAL_TWIN.md §6 of the model)
+const FUSE29_HMODE_ENTER = 0.7
+const FUSE29_HMODE_EXIT = 0.3
 
 # ── The fuse29 I/O contract (mirrors fuse29/spec.py; asserted against the bundle at load) ──
 const FUSE29_ACTUATOR_NAMES = (
@@ -114,9 +119,9 @@ function Base.show(io::IO, nn::Fuse29NN)
 end
 
 """
-    Fuse29State
+    PedestalNNState (alias `Fuse29State`)
 
-Recurrent state of the fuse29 step graph for a single shot (batch 1).
+Recurrent state of a pedestal-predictor step graph (fuse29 or fuse_efit) for a single shot (batch 1).
 Zeros are the correct initial condition at shot start. `fuse29_step` never
 mutates the state it is given; it returns a new one.
 
@@ -127,12 +132,18 @@ column-major arrays with the ONNX dimensions **reversed** (`conv` is
 the buffer ORT wants, so a tick costs no `permutedims` of the ~3 MB state — the
 generic ONNXRunTime.jl path permutes it on the way in and out and was ~50x
 slower than the graph itself.
+
+The element type is `Float32` for the ONNX graphs. With dual-number inputs the state carries the derivatives of the
+whole history, and the Julia graph (`fuse29_graph_step`) advances it.
 """
-struct Fuse29State
-    conv::Array{Float32,4}
-    ssm::Array{Float32,5}
+struct PedestalNNState{T<:Real}
+    conv::Array{T,4}
+    ssm::Array{T,5}
 end
-Base.copy(s::Fuse29State) = Fuse29State(copy(s.conv), copy(s.ssm))
+Base.copy(s::PedestalNNState) = PedestalNNState(copy(s.conv), copy(s.ssm))
+
+# The fuse_efit step graph carries the same two tensors (other sizes), so the container is shared.
+const Fuse29State = PedestalNNState
 
 # ── Path resolution ─────────────────────────────────────────────────────────
 
@@ -201,7 +212,7 @@ trying to write into the mount.
 # Container build usage (eager, pre-baked)
 
 ```
-ARG PEDESTAL_NN_HF_REVISION=main
+ARG PEDESTAL_NN_HF_REVISION=39d7e43599eeef90cfb0dee1ddfafa6649e21272
 ENV FUSE_PEDESTAL_NN_DIR=/opt/fuse29/artifacts
 RUN julia --project=\$FUSE_DIR -e \\
     'using FUSE; FUSE.download_pedestal_nn!(ENV["FUSE_PEDESTAL_NN_DIR"]; revision=ENV["PEDESTAL_NN_HF_REVISION"])'
@@ -462,7 +473,8 @@ committed state any number of times.
 Goes through the ONNX Runtime C API directly with the state in ORT's native
 layout (see [`Fuse29State`](@ref)); ~5 ms per tick on one core.
 """
-function fuse29_step(nn::Fuse29NN, u::AbstractVector{<:Real}, s::Fuse29State)
+function fuse29_step(nn::Fuse29NN, u::AbstractVector{<:Real}, s::PedestalNNState{Float32})
+    eltype(u) <: ForwardDiff.Dual && return fuse29_step(nn, u, PedestalNNState{eltype(u)}(s.conv, s.ssm))
     length(u) == FUSE29_N_ACTUATORS || error("fuse29_step: expected $(FUSE29_N_ACTUATORS) actuators, got $(length(u))")
     all(isfinite, u) || error("fuse29_step: non-finite actuator value(s): $(collect(zip(FUSE29_ACTUATOR_NAMES, u))[.!isfinite.(u)])")
     sess = nn.step
@@ -483,6 +495,15 @@ function fuse29_step(nn::Fuse29NN, u::AbstractVector{<:Real}, s::Fuse29State)
     return pred, Fuse29State(conv, ssm)
 end
 
+# Dual numbers (in the actuators or already in the state): the Julia graph, with weights of the value type of the duals
+function fuse29_step(nn::Fuse29NN, u::AbstractVector{<:Real}, s::PedestalNNState{D}) where {D<:ForwardDiff.Dual}
+    length(u) == FUSE29_N_ACTUATORS || error("fuse29_step: expected $(FUSE29_N_ACTUATORS) actuators, got $(length(u))")
+    all(isfinite, u) || error("fuse29_step: non-finite actuator value(s): $(collect(zip(FUSE29_ACTUATOR_NAMES, u))[.!isfinite.(u)])")
+    # the values of the actuators rounded to Float32, as the ONNX graph sees them
+    u32 = [x + (Float32(IMAS.force_float64(x)) - IMAS.force_float64(x)) for x in u]
+    return fuse29_graph_step(fuse29_graph(nn, ForwardDiff.valtype(D)), u32, s)
+end
+
 """
     fuse29_rollout(nn::Fuse29NN, U::AbstractMatrix{<:Real}) -> Matrix{Float32}
 
@@ -492,10 +513,10 @@ state. Returns `(K, 9)`. No length limit.
 function fuse29_rollout(nn::Fuse29NN, U::AbstractMatrix{<:Real})
     size(U, 2) == FUSE29_N_ACTUATORS || error("fuse29_rollout: expected (K, $(FUSE29_N_ACTUATORS)), got $(size(U))")
     K = size(U, 1)
-    out = Matrix{Float32}(undef, K, FUSE29_N_HEADS)
+    out = Matrix{eltype(U) <: ForwardDiff.Dual ? eltype(U) : Float32}(undef, K, FUSE29_N_HEADS)
     s = fuse29_init_state(nn)
     for k in 1:K
-        pred, s = fuse29_step(nn, @view(U[k, :]), s)
+        pred, s = fuse29_step(nn, U[k, :], s)
         out[k, :] .= pred
     end
     return out
@@ -511,6 +532,7 @@ causal); `K > nn.seq_len` is an error — use [`fuse29_rollout`](@ref).
 function fuse29_sequence(nn::Fuse29NN, U::AbstractMatrix{<:Real})
     size(U, 2) == FUSE29_N_ACTUATORS || error("fuse29_sequence: expected (K, $(FUSE29_N_ACTUATORS)), got $(size(U))")
     K = size(U, 1)
+    eltype(U) <: ForwardDiff.Dual && return fuse29_rollout(nn, U)   # the same result (causal network), on the Julia graph
     K <= nn.seq_len || error("fuse29_sequence: shot has $K ticks but the sequence graph is fixed at $(nn.seq_len); use fuse29_rollout")
     padded = zeros(Float32, 1, nn.seq_len, FUSE29_N_ACTUATORS)
     padded[1, 1:K, :] .= Float32.(U)
@@ -524,7 +546,12 @@ end
 
 The 9-vector of heads as a NamedTuple keyed by `FUSE29_HEAD_NAMES`.
 """
-fuse29_named(pred::AbstractVector) = NamedTuple{Symbol.(FUSE29_HEAD_NAMES)}(Tuple(Float64.(pred)))
+fuse29_named(pred::AbstractVector) = NamedTuple{Symbol.(FUSE29_HEAD_NAMES)}(Tuple(_nn_float64.(pred)))
+
+# Float64, keeping the derivatives of a dual number
+_nn_float64(x::Real) = Float64(x)
+_nn_float64(x::ForwardDiff.Dual) = x
+_nn_float32(x::Real) = Float32(IMAS.force_float64(x))
 
 """
     fuse29_prediction(nn::Fuse29NN, pred::AbstractVector, is_h_mode::Bool; time=NaN, n_ticks=0) -> NamedTuple
@@ -535,11 +562,11 @@ the (hysteretic) H-mode gate decision. The four H-mode-only heads
 trained on L-mode ticks and the graph emits unconstrained numbers for them there.
 """
 function fuse29_prediction(nn::Fuse29NN, pred::AbstractVector, is_h_mode::Bool; time::Float64=NaN, n_ticks::Int=0)
-    p = Float64.(pred)
-    gate(name, v) = (name in FUSE29_GATED_HEADS && !is_h_mode) ? NaN : v
+    p = _nn_float64.(pred)
+    gate(name, v) = (name in FUSE29_GATED_HEADS && !is_h_mode) ? oftype(v, NaN) : v
     vals = Tuple(gate(name, p[i]) for (i, name) in enumerate(FUSE29_HEAD_NAMES))
     heads = NamedTuple{Symbol.(FUSE29_HEAD_NAMES)}(vals)
-    return (; heads..., hmode_prob=p[end], is_h_mode, raw=Float32.(pred), rho_ref=nn.rho_ref, time, n_ticks)
+    return (; heads..., hmode_prob=p[end], is_h_mode, raw=Float32.(IMAS.force_float64.(pred)), rho_ref=nn.rho_ref, time, n_ticks, model=:fuse29)
 end
 
 """
@@ -610,66 +637,65 @@ end
 # ── Time-step bookkeeping for a host simulation ─────────────────────────────
 
 """
-    Fuse29Tracker
+    PedestalNNTracker (alias `Fuse29Tracker`)
 
 Per-shot bookkeeping that guarantees the recurrent state is advanced exactly
 once per 50 ms of simulated time, however often the host evaluates the pedestal
 inside a step (implicit coupling, rejected/repeated steps). Lives in
-`dd._aux[:fuse29]` so it survives actor re-creation.
+`dd._aux[:fuse29]` (fuse29) or `dd._aux[:fuse_efit]` (fuse_efit) so it survives
+actor re-creation.
 
 - `committed*` : state/time/gate after the last *accepted* host step
 - `pending*`   : state/time/gate advanced to the most recent `t_now` (not yet committed)
 - `last`       : most recent 9-vector, for zero-order hold when the host steps faster than 50 ms
 - `t_start`    : start of the model's 50 ms grid (shot start, or `nn_warmup_time`)
 """
-mutable struct Fuse29Tracker
-    committed::Fuse29State
+mutable struct PedestalNNTracker
+    committed::PedestalNNState
     committed_time::Float64
     committed_hmode::Bool
-    pending::Fuse29State
+    pending::PedestalNNState
     pending_time::Float64
     pending_hmode::Bool
     t_start::Float64
-    last::Vector{Float32}
+    last::Vector{<:Real}
     n_total::Int
     units_checked::Bool
 end
 
-function Fuse29Tracker(nn::Fuse29NN, t_start::Float64)
-    s = fuse29_init_state(nn)
-    return Fuse29Tracker(s, t_start, false, s, t_start, false, t_start, fill(NaN32, FUSE29_N_HEADS), 0, false)
+const Fuse29Tracker = PedestalNNTracker
+
+function PedestalNNTracker(s0::PedestalNNState, n_heads::Int, t_start::Float64)
+    return PedestalNNTracker(s0, t_start, false, s0, t_start, false, t_start, fill(NaN32, n_heads), 0, false)
 end
 
-"""
-    fuse29_advance!(tr::Fuse29Tracker, nn::Fuse29NN, t_now::Float64, actuators_at::Function;
-                    hmode_enter=0.7, hmode_exit=0.3) -> (pred::Vector{Float32}, is_h_mode::Bool, n_ticks::Int)
+PedestalNNTracker(nn::Fuse29NN, t_start::Float64) = PedestalNNTracker(fuse29_init_state(nn), FUSE29_N_HEADS, t_start)
 
-Bring the model up to `t_now`. `actuators_at(t)` must return the 29-vector of
-raw-unit actuators for the 50 ms interval ending at `t`.
+"""
+    pedestal_nn_advance!(tr::PedestalNNTracker, period::Float64, t_now::Float64, step_at::Function;
+                         hmode_enter=0.7, hmode_exit=0.3) -> (pred::Vector{Float32}, is_h_mode::Bool, n_ticks::Int)
+
+Bring a pedestal predictor up to `t_now`. `step_at(t, state) -> (pred, new_state)`
+must run ONE model tick for the `period` interval ending at `t` without mutating
+`state` (the H-mode probability is the last element of `pred`).
 
 1. If `t_now` is past the pending time, the pending state is committed (exactly
    one commit per accepted host step). A re-run at the same `t_now` commits
    nothing and re-steps from the committed state, so iterating inside a step
    never advances the model's clock.
-2. `n = floor((t_now - committed_time) / period)` ticks are stepped, each fed the
-   actuators for its own 50 ms sub-interval (catch-up when the host steps slower
-   than 50 ms; warm-up replay from `t_start`).
+2. `n = floor((t_now - committed_time) / period)` ticks are stepped, each for its
+   own 50 ms sub-interval (catch-up when the host steps slower than 50 ms;
+   warm-up replay from `t_start`).
 3. `n == 0` (host steps faster than 50 ms): zero-order hold of the last output.
 
 The H-mode gate is a Schmitt trigger: enter H-mode when `hmode > hmode_enter`,
-leave when `hmode < hmode_exit`, ignore the ambiguous middle — `hmode` is right
-~94% of the time with the errors concentrated at L–H / H–L transitions, so a
-bare threshold chatters there. Note also that under a constant actuator request
-the `hmode` probability decays slowly beyond the ~12.8 s the model was trained
-on (the state encodes elapsed shot time); the hysteresis makes the gate robust
-to that, but very long steady-state runs should treat the gate with suspicion.
+leave when `hmode < hmode_exit`, ignore the ambiguous middle.
 """
-function fuse29_advance!(tr::Fuse29Tracker, nn::Fuse29NN, t_now::Float64, actuators_at::Function;
-                         hmode_enter::Float64=0.7, hmode_exit::Float64=0.3)
-    period = nn.period_s
+function pedestal_nn_advance!(tr::PedestalNNTracker, period::Float64, t_now::Float64, step_at::Function;
+                              hmode_enter::Float64=0.7, hmode_exit::Float64=0.3)
     eps = 1e-3 * period
-    hmode_exit <= hmode_enter || error("fuse29_advance!: hmode_exit ($hmode_exit) must be <= hmode_enter ($hmode_enter)")
-    t_now >= tr.committed_time - eps || error("fuse29_advance!: t_now=$t_now is before the committed time $(tr.committed_time); reset the tracker for a rewind")
+    hmode_exit <= hmode_enter || error("pedestal_nn_advance!: hmode_exit ($hmode_exit) must be <= hmode_enter ($hmode_enter)")
+    t_now >= tr.committed_time - eps || error("pedestal_nn_advance!: t_now=$t_now is before the committed time $(tr.committed_time); reset the tracker for a rewind")
 
     # commit exactly once per accepted host step
     if t_now > tr.pending_time + eps
@@ -684,9 +710,8 @@ function fuse29_advance!(tr::Fuse29Tracker, nn::Fuse29NN, t_now::Float64, actuat
     pred = tr.last
     for i in 1:n
         t_i = tr.committed_time + i * period
-        u = actuators_at(t_i)
-        pred, s = fuse29_step(nn, u, s)
-        p = Float64(pred[end])
+        pred, s = step_at(t_i, s)
+        p = IMAS.force_float64(pred[end])   # the gate is a discrete decision: it looks at the value only
         h = h ? (p > hmode_exit) : (p > hmode_enter)
     end
     if n > 0
@@ -697,4 +722,24 @@ function fuse29_advance!(tr::Fuse29Tracker, nn::Fuse29NN, t_now::Float64, actuat
         tr.n_total += n
     end
     return pred, h, n
+end
+
+"""
+    fuse29_advance!(tr::Fuse29Tracker, nn::Fuse29NN, t_now::Float64, actuators_at::Function;
+                    hmode_enter=0.7, hmode_exit=0.3) -> (pred::Vector{Float32}, is_h_mode::Bool, n_ticks::Int)
+
+Bring fuse29 up to `t_now` (see [`pedestal_nn_advance!`](@ref) for the commit /
+catch-up / hold rules). `actuators_at(t)` must return the 29-vector of raw-unit
+actuators for the 50 ms interval ending at `t`.
+
+`hmode` is right ~94% of the time with the errors concentrated at L–H / H–L
+transitions, so a bare threshold chatters there; hence the Schmitt trigger. Note
+also that under a constant actuator request the `hmode` probability decays
+slowly beyond the ~12.8 s the model was trained on (the state encodes elapsed
+shot time); the hysteresis makes the gate robust to that, but very long
+steady-state runs should treat the gate with suspicion.
+"""
+function fuse29_advance!(tr::Fuse29Tracker, nn::Fuse29NN, t_now::Float64, actuators_at::Function;
+                         hmode_enter::Float64=0.7, hmode_exit::Float64=0.3)
+    return pedestal_nn_advance!(tr, nn.period_s, t_now, (t, s) -> fuse29_step(nn, actuators_at(t), s); hmode_enter, hmode_exit)
 end

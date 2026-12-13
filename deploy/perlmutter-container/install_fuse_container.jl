@@ -12,6 +12,9 @@
 #   JULIA_CPU_TARGET   sysimage CPU target              (required)
 # Optional:
 #   FUSE_MAKEFILE      path to FUSE Makefile to parse   (default /opt/build/Makefile)
+#   FUSE_BUILD_VERSION FUSE release to install, e.g. v1.2.1 (from the
+#                      Containerfile's FUSE_VERSION build arg; empty = newest
+#                      registered FUSE)
 
 @assert (Threads.nthreads() == 1) "Error: Installing FUSE sysimage requires running Julia with one thread"
 @assert ("JULIA_CPU_TARGET" in keys(ENV)) "Error: Must define JULIA_CPU_TARGET environment variable"
@@ -84,7 +87,22 @@ Pkg.activate(install_dir)
 # kernel. It is NOT a FUSE dependency. The v1.1.6 image got it from a dedicated
 # late Containerfile layer that was built into that release but never merged to
 # master, so v1.2.0 — built from master — shipped without it.
-Pkg.add([["FUSE", "Plots", "IJulia", "WebIO", "Interact", "EFIT", "ArgParse", "Revise"]; packages])
+# FUSE is pinned to the image's release (FUSE_BUILD_VERSION): unpinned, Pkg.add
+# installs the newest registered FUSE, so rebuilding an older release would
+# silently bake a newer FUSE under the older tag.
+fuse_build_version = get(ENV, "FUSE_BUILD_VERSION", "")
+fuse_pin = tryparse(VersionNumber, fuse_build_version)
+if fuse_pin === nothing && !isempty(fuse_build_version)
+    @warn "FUSE_BUILD_VERSION=$fuse_build_version is not a version number; installing the newest registered FUSE"
+end
+println("    FUSE version: ", fuse_pin === nothing ? "newest registered" : fuse_pin)
+pkg_specs = map([["FUSE", "Plots", "IJulia", "WebIO", "Interact", "EFIT", "ArgParse", "Revise"]; packages]) do name
+    if name == "FUSE" && fuse_pin !== nothing
+        return Pkg.PackageSpec(; name, version=fuse_pin)
+    end
+    return Pkg.PackageSpec(; name)
+end
+Pkg.add(pkg_specs)
 Pkg.build("IJulia")
 
 println()
