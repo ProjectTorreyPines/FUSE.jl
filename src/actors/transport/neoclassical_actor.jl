@@ -93,8 +93,9 @@ Writes neoclassical transport fluxes to `dd.core_transport.model[:neoclassical]`
 
 Sets the model identifier based on the selected model (Chang-Hinton, NEO, or Hirshman-Sigmar)
 and converts flux results from GACODE format to IMAS format. The number and type of fluxes 
-written depend on the model: Chang-Hinton provides only ion energy flux, while NEO and 
-Hirshman-Sigmar provide comprehensive electron/ion energy, particle, and momentum fluxes.
+written depend on the model: Chang-Hinton provides only ion energy flux, NEO provides
+electron/ion energy, particle, and momentum fluxes, Hirshman-Sigmar provides
+electron/ion energy and particle fluxes.
 """
 function _finalize(actor::ActorNeoclassical)
     par = actor.par
@@ -113,7 +114,8 @@ function _finalize(actor::ActorNeoclassical)
 
     elseif par.model == :neo
         model.identifier.name = "NEO"
-        GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), actor.flux_solutions, m1d, eqt, cp1d)
+        # NEO momentum flux is along the GACODE (clockwise) toroidal angle
+        GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), actor.flux_solutions, m1d, eqt, cp1d; momentum_convention=:neo)
 
     elseif par.model == :hirshmansigmar
         model.identifier.name = "Hirshman-Sigmar"
