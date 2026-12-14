@@ -86,6 +86,8 @@ RUN apt-get update \
 # cache-hit the old install and silently bake the previous FUSE version.
 # Same-version rebuilds still reuse the cache. Kept AFTER the REPL warm-up so a
 # version change does not needlessly invalidate that (version-independent) layer.
+# install_fuse_container.jl also pins FUSE to this version, so an older release
+# can be rebuilt after a newer one has been registered.
 ARG FUSE_VERSION=""
 ENV FUSE_BUILD_VERSION="${FUSE_VERSION}"
 

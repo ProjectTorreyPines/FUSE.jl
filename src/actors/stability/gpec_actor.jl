@@ -31,6 +31,8 @@
     wall::Switch{Symbol} = Switch{Symbol}([:nowall, :conformal], "-", "Ideal conducting wall"; default=:nowall)
     wall_standoff_fraction::Entry{T} =
         Entry{T}("-", "Conformal wall distance from the plasma in units of the minor radius 0.5(max R - min R); used only by `wall = :conformal`")
+    local_stability_flag::Entry{Bool} =
+        Entry{Bool}("-", "Also evaluate the local Mercier and ballooning stability of each flux surface (kept in `actor.local_stability`)"; default=false)
     verbose::Entry{Bool} = act_common_parameters(; verbose=false)
 end
 
@@ -39,12 +41,13 @@ mutable struct ActorGPEC{D,P} <: SingleAbstractActor{D,P}
     par::OverrideParameters{P,FUSEparameters__ActorGPEC{P}}
     ffs::Any # GPEC ForceFreeStatesResult of the last run
     δW::Vector{Pair{Int,Float64}} # least-stable total energy for each toroidal mode number n
+    local_stability::Any # GPEC Mercier/ballooning result when `local_stability_flag` is set
 end
 
 function ActorGPEC(dd::IMAS.DD{D}, par::FUSEparameters__ActorGPEC{P}; kw...) where {D<:Real,P<:Real}
     logging_actor_init(ActorGPEC)
     par = OverrideParameters(par; kw...)
-    return ActorGPEC{D,P}(dd, par, nothing, Pair{Int,Float64}[])
+    return ActorGPEC{D,P}(dd, par, nothing, Pair{Int,Float64}[], nothing)
 end
 
 """
@@ -53,6 +56,7 @@ end
 Evaluates the ideal MHD stability of the equilibrium in `dd.equilibrium.time_slice[]` with
 [GPEC](https://github.com/OpenFUSIONToolkit/GPEC): the free-boundary total energy δW of the least-stable
 mode for each toroidal mode number n = `nn_low:nn_high`. δW < 0 means the plasma is ideal-MHD unstable to that n.
+With `local_stability_flag`, it also evaluates the local Mercier and ballooning stability of each flux surface.
 
 GPEC is an optional dependency: load it with `using GeneralizedPerturbedEquilibrium` before running this actor.
 
@@ -79,6 +83,7 @@ function _step(actor::ActorGPEC)
     end
     actor.ffs = ext.gpec_solve(actor)
     actor.δW = ext.least_stable_energies(actor.ffs)
+    actor.local_stability = par.local_stability_flag ? ext.gpec_local_stability(actor) : nothing
 
     return actor
 end

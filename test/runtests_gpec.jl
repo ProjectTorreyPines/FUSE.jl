@@ -30,4 +30,9 @@ using Test
     # the default poloidal harmonic range is converged: widening it barely changes δW
     wide = FUSE.ActorGPEC(deepcopy(dd), act; delta_mlow=8, delta_mhigh=8)
     @test wide.δW[1].second ≈ actor.δW[1].second rtol = 1e-2
+
+    # local Mercier and ballooning stability, only when asked for
+    @test actor.local_stability === nothing
+    loc = FUSE.ActorGPEC(deepcopy(dd), act; local_stability_flag=true)
+    @test loc.local_stability !== nothing
 end

@@ -511,7 +511,7 @@ Actuators (`source`, as for fuse29; see [`_pedestal_nn_common_actuators`](@ref))
 |---|---|---|---|
 | `pinj` | MW | `dd._aux[:zmq_Pnbi]` / 1e6 | Σ `dd.pulse_schedule.nbi.unit[].power.reference` / 1e6; 0 when the dd has no beams |
 | `tinj` | N·m | Σ `dd._aux[:zmq_tinj_per_beam]` | NBI `core_sources` torque, else the beam-geometry estimate; 0 when the dd has no beams |
-| `ech_mw` | MW | `dd._aux[:zmq_Pech]` / 1e6 | Σ `dd.ec_launchers.beam[].power_launched` / 1e6; 0 when the dd has no launchers |
+| `ech_mw` | MW | `dd._aux[:zmq_Pech]` / 1e6 | Σ `dd.pulse_schedule.ec.beam[].power_launched.reference` / 1e6, else Σ `dd.ec_launchers.beam[].power_launched` / 1e6; 0 when the dd has neither |
 | `gasa_cal..gase_cal` | Torr·L/s | `dd._aux[:zmq_gas[a-e]_cal]` | `dd.gas_injection.valve[]` `GASA..GASE` |
 | `bt` | T (signed) | `dd.equilibrium.vacuum_toroidal_field.b0` | same |
 
@@ -636,7 +636,7 @@ function pedestal_nn_record!(aux, model::Symbol, input_names, indicator_names, h
     if !isempty(h.time) && abs(time - h.time[end]) <= 1e-9
         # repeated evaluation of the same host step; a zero-order-hold call (n_ticks == 0) keeps the inputs of the tick it holds
         n_ticks == 0 || (h.inputs[end] = Float32.(inputs); h.indicators[end] = Float32.(indicators))
-        h.predictions[end] = Float32.(pred)
+        h.predictions[end] = _nn_float32.(pred)
         h.is_h_mode[end] = is_h_mode
         h.n_ticks[end] = n_ticks
     else
@@ -644,7 +644,7 @@ function pedestal_nn_record!(aux, model::Symbol, input_names, indicator_names, h
         push!(h.time, time)
         push!(h.inputs, held ? copy(h.inputs[end]) : Float32.(inputs))
         push!(h.indicators, held ? copy(h.indicators[end]) : Float32.(indicators))
-        push!(h.predictions, Float32.(pred))
+        push!(h.predictions, _nn_float32.(pred))
         push!(h.is_h_mode, is_h_mode)
         push!(h.n_ticks, n_ticks)
     end

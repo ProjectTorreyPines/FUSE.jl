@@ -20,6 +20,11 @@
         offaxis_beams::Vector{String}=["15"],
         counter_beams::Vector{String}=["21"],
         data_dir::String="",
+        EFIT_fallback_tree::String="",
+        EFIT_gap_factor::Float64=2.0,
+        EFIT_hard_gap_s::Float64=0.035,
+        efit_provenance::Union{Nothing,Dict{String,Any}}=nothing,
+        bad_time_slices::Union{Nothing,BadTimeSlices}=nothing,
         rho_grid::Union{Nothing,Int}=nothing
     )
 
@@ -37,6 +42,15 @@ off-axis / counter-Ip when filling beam geometry from templates in the `pull_gsl
 (matched against the source name, e.g. "15"/"21"); everything else is co-Ip. The known
 shot-dependent history of the 150° and 210° beamlines overrides this configuration
 (see [`d3d_beam_template`](@ref)).
+
+`EFIT_fallback_tree` (e.g. "EFIT01") fills interior gaps of `EFIT_tree` wider than `EFIT_gap_factor` times its median
+spacing (or, EFIT02 from EFIT01 only, `>= EFIT_hard_gap_s`) with the fallback tree's slices; `efit_provenance`, if given,
+receives the source tree of each slice (see [`d3d_efit_fallback!`](@ref)).
+
+With `bad_time_slices`, time slices that the equilibrium flux surfaces, the profile fits or the
+pedestal setup fail on are dropped and recorded there instead of failing the case ([`BadTimeSlices`](@ref)).
+The same holds for the slices of `EFIT_fallback_tree`: those that cannot be used do not fill a gap, and the
+ones a gap asked for are recorded.
 
 `rho_grid` sets the number of radial points of the profile fit (`act.ActorFitProfiles.rho_grid`; `nothing` keeps its default).
 """
@@ -59,9 +73,15 @@ function case_parameters(::Val{:D3D}, shot::Int;
     offaxis_beams::Vector{String}=["15"],
     counter_beams::Vector{String}=["21"],
     data_dir::String="",
+    EFIT_fallback_tree::String="",
+    EFIT_gap_factor::Float64=2.0,
+    EFIT_hard_gap_s::Float64=0.035,
+    efit_provenance::Union{Nothing,Dict{String,Any}}=nothing,
+    bad_time_slices::Union{Nothing,BadTimeSlices}=nothing,
     rho_grid::Union{Nothing,Int}=nothing
 )
     ini, act = case_parameters(Val(:D3D_machine))
+    EFIT_tree_name = EFIT_tree # EFIT_tree is rewritten for USERnn trees below
     rho_grid === nothing || (act.ActorFitProfiles.rho_grid = rho_grid)
     ini.general.casename = "D3D $shot"
     omfit_host_original = omfit_host
@@ -219,6 +239,23 @@ function case_parameters(::Val{:D3D}, shot::Int;
     @info("Loading files: $(join(map(basename,split(ini.ods.filename,","))," ; "))")
     ini.general.dd = dd1 = load_ods(ini; error_on_missing_coordinates=false, time_from_ods=true)
 
+    # the fetch does not fill equilibrium.code.name: record the tree, then backfill its gaps from a fallback tree
+    dd1.equilibrium.code.name = EFIT_tree_name
+    if !isempty(EFIT_fallback_tree) && EFIT_fallback_tree != EFIT_tree_name
+        # the fallback tree's unusable slices go to a record of their own: only those the gaps asked for are kept
+        fallback_bad = bad_time_slices === nothing ? nothing : BadTimeSlices()
+        fetch_fallback() = case_parameters(Val(:D3D), shot;
+            fit_profiles=false, EFIT_tree=EFIT_fallback_tree, PROFILES_tree, CER_analysis_type,
+            PROFILES_run_id, omfit_host=omfit_host_original, omfit_root, omas_root,
+            use_local_cache=true, use_interferometer, pull_gslite_min, offaxis_beams, counter_beams, data_dir,
+            bad_time_slices=fallback_bad)[1].general.dd
+        prov = d3d_efit_fallback!(dd1, fetch_fallback, EFIT_tree_name, EFIT_fallback_tree; gap_factor=EFIT_gap_factor, hard_gap_s=EFIT_hard_gap_s)
+        fallback_bad === nothing || d3d_efit_fallback_bad_slices!(bad_time_slices, fallback_bad, prov)
+    else
+        prov = efit_provenance === nothing ? nothing : d3d_efit_provenance(dd1, EFIT_tree_name, EFIT_fallback_tree; gap_factor=EFIT_gap_factor, hard_gap_s=NaN)
+    end
+    efit_provenance === nothing || merge!(efit_provenance, prov)
+
     n_eq = length(ini.general.dd.equilibrium.time_slice)
     t_eq = n_eq >= 2 ? ini.general.dd.equilibrium.time_slice[2].time : (n_eq == 1 ? ini.general.dd.equilibrium.time_slice[1].time : -Inf)
     t_cp = length(ini.general.dd.core_profiles.profiles_1d) >= 2 ? ini.general.dd.core_profiles.profiles_1d[2].time : -Inf
@@ -256,7 +293,7 @@ function case_parameters(::Val{:D3D}, shot::Int;
     repair_pf_active_omas_turns!(dd1.pf_active)
 
     if !isempty(dd1.equilibrium.time_slice)
-        IMAS.flux_surfaces(dd1.equilibrium, IMAS.first_wall(dd1.wall)...)
+        flux_surfaces!(dd1, bad_time_slices)
     end
 
     # set time basis
@@ -276,6 +313,7 @@ function case_parameters(::Val{:D3D}, shot::Int;
             dd1.charge_exchange.channel)
         if n_cer < 5 && CER_analysis_type != "CERQUICK"
             @warn "Shot $shot: only $n_cer CER channels with $CER_analysis_type — retrying with CERQUICK"
+            bad_time_slices === nothing || empty!(bad_time_slices.records)
             return case_parameters(Val(:D3D), shot;
                 fit_profiles, EFIT_tree, PROFILES_tree,
                 CER_analysis_type="CERQUICK",
@@ -284,11 +322,12 @@ function case_parameters(::Val{:D3D}, shot::Int;
                 time_averaging, rho_averaging,
                 new_impurity_match_power_rad,
                 use_local_cache, use_interferometer,
-                pull_gslite_min, offaxis_beams, counter_beams, data_dir, rho_grid)
+                pull_gslite_min, offaxis_beams, counter_beams, data_dir,
+                EFIT_fallback_tree, EFIT_gap_factor, EFIT_hard_gap_s, efit_provenance, bad_time_slices, rho_grid)
         elseif n_cer < 5
             @warn "Shot $shot: only $n_cer CER channels with CERQUICK — falling back to ZIPFIT profiles"
         else
-            ActorFitProfiles(dd1, act; time_averaging, rho_averaging, time_basis_ids=:equilibrium, use_interferometer)
+            ActorFitProfiles(dd1, act; time_averaging, rho_averaging, time_basis_ids=:equilibrium, use_interferometer, bad_time_slices)
         end
     end
 
@@ -331,7 +370,11 @@ function case_parameters(::Val{:D3D}, shot::Int;
         act.ActorPedestal.density_match = :ne_line
     end
 
-    set_ini_act_from_ods!(ini, act)
+    set_ini_act_from_ods!(ini, act; bad_time_slices)
+    # dropped slices at the start move the simulation start, kept at the second equilibrium slice
+    if bad_time_slices !== nothing && length(dd1.equilibrium.time) >= 2
+        ini.time.simulation_start = max(ini.time.simulation_start, dd1.equilibrium.time[2])
+    end
 
     #### ACT ####
 
@@ -342,6 +385,247 @@ function case_parameters(::Val{:D3D}, shot::Int;
     end
 
     return ini, act
+end
+
+"""
+    nbi_power_weighted_fractions(t::AbstractVector, P::AbstractVector, F::AbstractMatrix, t0::Real, t1::Real)
+
+Energy-weighted split of what a beam launched over `t0 <= t <= t1` among its energy components:
+p_k = Σ_i P_i⁺ F[k,i] dt_i / Σ_i P_i⁺ Σ_j F[j,i] dt_i, with `F` of size (ncomponents, ntime).
+
+Returns `nothing` if the beam launched no energy in the window.
+"""
+function nbi_power_weighted_fractions(t::AbstractVector, P::AbstractVector, F::AbstractMatrix, t0::Real, t1::Real)
+    n = length(t)
+    @assert length(P) == n && size(F, 2) == n "lengths t $n, P $(length(P)), F $(size(F))"
+    num = zeros(size(F, 1))
+    den = 0.0
+    for i in 1:n
+        t0 <= t[i] <= t1 || continue
+        dt = (t[min(i + 1, n)] - t[max(i - 1, 1)]) / 2
+        Fi = view(F, :, i)
+        (all(isfinite, Fi) && isfinite(P[i])) || continue
+        w = max(P[i], 0.0) * dt
+        num .+= w .* Fi
+        den += w * sum(Fi)
+    end
+    return den > 0 ? num ./ den : nothing
+end
+
+"""
+    d3d_nbi_power_weighted_fractions!(ini::ParametersAllInits, t0::Real, t1::Real)
+
+Replace each `ini.general.dd.nbi.unit[].beam_power_fraction` (the per-component maximum over the
+shot set by `case_parameters(:D3D, shot)`) with `nbi_power_weighted_fractions` over
+`[t0, t1]`, read from the time-resolved `nbi_ods_<shot>.h5` in `ini.ods.filename`.
+
+The per-component maxima come from different times, so the E/3 share is typically ~2x what is
+delivered. Units missing from the file, or off in the window, keep the maximum.
+Returns the number of units replaced.
+"""
+function d3d_nbi_power_weighted_fractions!(ini::ParametersAllInits, t0::Real, t1::Real)
+    files = strip.(split(ini.ods.filename, ","))
+    k = findfirst(f -> startswith(basename(f), "nbi_ods_"), files)
+    if k === nothing
+        @warn "d3d_nbi_power_weighted_fractions!: no nbi_ods_<shot>.h5 in ini.ods.filename"
+        return 0
+    end
+    t, units = HDF5.h5open(String(files[k]), "r") do f
+        t = Float64.(vec(read(f["nbi/time"])))
+        units = Dict{String,Tuple{Vector{Float64},Matrix{Float64}}}()
+        for name in keys(f["nbi/unit"])
+            u = f["nbi/unit/$name"]
+            P = Float64.(vec(read(u["power_launched/data"])))
+            F = Float64.(read(u["beam_power_fraction/data"]))
+            size(F, 2) == length(t) || (F = permutedims(F))
+            units[String(read(u["name"]))] = (P, F)
+        end
+        return t, units
+    end
+    n = 0
+    for nbu in ini.general.dd.nbi.unit
+        if !haskey(units, nbu.name)
+            @warn "d3d_nbi_power_weighted_fractions!: $(nbu.name) not in $(basename(files[k]))"
+            continue
+        end
+        p = nbi_power_weighted_fractions(t, units[nbu.name]..., t0, t1)
+        p === nothing && continue
+        nbu.beam_power_fraction.time = [0.0]
+        nbu.beam_power_fraction.data = reshape(p, :, 1)
+        n += 1
+    end
+    return n
+end
+
+"""
+    d3d_nbi_power_weighted_fractions!(ini::ParametersAllInits, act::ParametersAllActors, t0::Real, t1::Real)
+
+As `d3d_nbi_power_weighted_fractions!(ini, t0, t1)`, and has the beam deposition use the result:
+`ActorSimpleNB` reads `beam_power_fraction` only with `power_fractions = :beam_power_fraction`, which
+this sets when at least one unit was replaced. Otherwise `act` is left as it is.
+"""
+function d3d_nbi_power_weighted_fractions!(ini::ParametersAllInits, act::ParametersAllActors, t0::Real, t1::Real)
+    n = d3d_nbi_power_weighted_fractions!(ini, t0, t1)
+    if n > 0
+        act.ActorSimpleNB.power_fractions = :beam_power_fraction
+    end
+    return n
+end
+
+"""
+    d3d_efit_interior_gaps(time::AbstractVector, gap_factor::Real, hard_gap_s::Real)
+
+Intervals `(time[i], time[i+1])`, `i >= 2`, wider than `gap_factor` times the median spacing or `>= hard_gap_s`.
+
+The first interval is excluded: the simulation starts at `time_slice[2]`, and a slice inserted before it would move the start.
+"""
+function d3d_efit_interior_gaps(time::AbstractVector, gap_factor::Real, hard_gap_s::Real)
+    dts = sort!(diff(time))
+    dt_med = dts[(length(dts)+1)÷2]
+    gaps = [(time[i], time[i+1]) for i in 2:length(time)-1 if (time[i+1] - time[i] > gap_factor * dt_med || time[i+1] - time[i] >= hard_gap_s)]
+    return gaps, dt_med
+end
+
+"""
+    d3d_efit_splice_checks(dd1::IMAS.DD, dd_fb::IMAS.DD)
+
+Whether slices of `dd_fb` can be copied into `dd1`: equal `vacuum_toroidal_field.r0` and equal (sign b0, sign ip).
+Grid and profile-length differences are reported but not fatal.
+"""
+function d3d_efit_splice_checks(dd1::IMAS.DD, dd_fb::IMAS.DD)
+    checks = Pair{String,String}[]
+    ts1, tsf = dd1.equilibrium.time_slice, dd_fb.equilibrium.time_slice
+    if isempty(ts1) || isempty(tsf)
+        push!(checks, "slices_present" => "FAIL: $(length(ts1)) vs $(length(tsf))")
+        return false, checks
+    end
+    ok = true
+    r1, rf = dd1.equilibrium.vacuum_toroidal_field.r0, dd_fb.equilibrium.vacuum_toroidal_field.r0
+    if isapprox(r1, rf; rtol=1e-9)
+        push!(checks, "vacuum_toroidal_field.r0" => "PASS: $r1")
+    else
+        push!(checks, "vacuum_toroidal_field.r0" => "FAIL: $r1 vs $rf")
+        ok = false
+    end
+    mean(x) = sum(x) / length(x)
+    sb1 = Int(sign(mean(dd1.equilibrium.vacuum_toroidal_field.b0)))
+    sbf = Int(sign(mean(dd_fb.equilibrium.vacuum_toroidal_field.b0)))
+    si1 = Int(sign(mean([ts.global_quantities.ip for ts in ts1])))
+    sif = Int(sign(mean([ts.global_quantities.ip for ts in tsf])))
+    if sb1 == sbf && si1 == sif
+        push!(checks, "cocos_sign_pair" => "PASS: (sign b0, sign ip) = ($sb1, $si1)")
+    else
+        push!(checks, "cocos_sign_pair" => "FAIL: ($sb1, $si1) vs ($sbf, $sif)")
+        ok = false
+    end
+    g1, gf = ts1[1].profiles_2d[1].grid, tsf[1].profiles_2d[1].grid
+    for (name, a, b) in (("grid.dim1", g1.dim1, gf.dim1), ("grid.dim2", g1.dim2, gf.dim2))
+        same = length(a) == length(b) && isapprox(first(a), first(b)) && isapprox(last(a), last(b))
+        push!(checks, "profiles_2d[0].$name" => (same ? "PASS: n=$(length(a)) [$(first(a)), $(last(a))]" :
+                                                 "WARN: n=$(length(a)) [$(first(a)), $(last(a))] vs n=$(length(b)) [$(first(b)), $(last(b))]"))
+    end
+    n1, nf = length(ts1[1].profiles_1d.psi), length(tsf[1].profiles_1d.psi)
+    push!(checks, "profiles_1d.psi length" => (n1 == nf ? "PASS: $n1" : "WARN: $n1 vs $nf"))
+    return ok, checks
+end
+
+function d3d_efit_provenance(dd1::IMAS.DD, primary::AbstractString, fallback::AbstractString;
+    gap_factor::Real, hard_gap_s::Real, gaps=Tuple{Float64,Float64}[], fill_counts=Int[], checks=Pair{String,String}[],
+    slice_trees=fill(String(primary), length(dd1.equilibrium.time_slice)))
+    return Dict{String,Any}(
+        "primary_tree" => String(primary),
+        "fallback_tree" => String(fallback),
+        "gap_factor" => Float64(gap_factor),
+        "hard_gap_s" => Float64(hard_gap_s),
+        "gaps" => [Dict("t_lo" => lo, "t_hi" => hi, "n_filled" => get(fill_counts, i, 0)) for (i, (lo, hi)) in enumerate(gaps)],
+        "checks" => checks,
+        "slice_times" => [ts.time for ts in dd1.equilibrium.time_slice],
+        "slice_trees" => collect(String, slice_trees))
+end
+
+"""
+    d3d_efit_fallback_bad_slices!(bad_time_slices::BadTimeSlices, fallback_bad::BadTimeSlices, prov::AbstractDict)
+
+Of the slices the fallback tree could not use (`fallback_bad`), record in `bad_time_slices` those the primary
+tree would have taken: inside a gap of the provenance `prov` of [`d3d_efit_fallback!`](@ref), or all of them
+when it has no gaps (the fallback replaced a primary tree with too few slices). The stage names the fallback tree.
+"""
+function d3d_efit_fallback_bad_slices!(bad_time_slices::BadTimeSlices, fallback_bad::BadTimeSlices, prov::AbstractDict)
+    gaps = prov["gaps"]
+    for r in fallback_bad.records
+        (isempty(gaps) || any(g -> g["t_lo"] < r.time < g["t_hi"], gaps)) || continue
+        record!(bad_time_slices, r.time, "$(prov["fallback_tree"]) fallback: $(r.stage)", r.reason, "not used to fill $(prov["primary_tree"])")
+    end
+    return bad_time_slices
+end
+
+"""
+    d3d_efit_fallback!(dd1::IMAS.DD, fetch_fallback::Function, primary::AbstractString, fallback::AbstractString; gap_factor::Real, hard_gap_s::Real)
+
+Fill interior gaps of `dd1.equilibrium` (see [`d3d_efit_interior_gaps`](@ref); `hard_gap_s` applies to EFIT02 -> EFIT01 only)
+with the slices of the `fallback` tree that fall strictly inside them. With fewer than 3 primary slices, the fallback replaces the primary.
+
+`fetch_fallback()` returns the fallback tree's `dd` and is only called when there is something to fill.
+`equilibrium.vacuum_toroidal_field.b0` is rebuilt from each tree's own values and `equilibrium.code.name` becomes `"<primary>+<fallback>"`.
+Returns the provenance (source tree of each slice, gaps, splice checks) as a Dict.
+"""
+function d3d_efit_fallback!(dd1::IMAS.DD, fetch_fallback::Function, primary::AbstractString, fallback::AbstractString; gap_factor::Real, hard_gap_s::Real)
+    eq = dd1.equilibrium
+    t1 = isempty(eq.time_slice) ? Float64[] : copy(eq.time)
+    too_sparse = length(t1) < 3
+    gaps = Tuple{Float64,Float64}[]
+    hard_gap_s = (primary == "EFIT02" && fallback == "EFIT01") ? hard_gap_s : Inf
+    unmerged(; kw...) = d3d_efit_provenance(dd1, primary, fallback; gap_factor, hard_gap_s, kw...)
+    if too_sparse
+        @warn "$primary has only $(length(t1)) equilibrium slice(s): using $fallback instead"
+    else
+        gaps, dt_med = d3d_efit_interior_gaps(t1, gap_factor, hard_gap_s)
+        isempty(gaps) && return unmerged()
+        @warn "$primary has $(length(gaps)) gap(s) beyond $(gap_factor)x its median spacing ($(round(dt_med; digits=4)) s) or $(hard_gap_s) s: " *
+              join(("$(round(lo; digits=4))-$(round(hi; digits=4)) s" for (lo, hi) in gaps), ", ") * ", filling from $fallback"
+    end
+
+    dd_fb = fetch_fallback()
+    # an empty primary has nothing to be consistent with
+    ok, checks = isempty(t1) ? (true, Pair{String,String}[]) : d3d_efit_splice_checks(dd1, dd_fb)
+    if !ok
+        @error "$primary and $fallback cannot be spliced, keeping $primary as fetched:\n" * join(("    $k  $v" for (k, v) in checks), "\n")
+        return unmerged(; gaps, checks)
+    end
+
+    # per-slice b0 is an expression of the parent's b0 array: snapshot each tree's values before moving slices
+    tree_of, b0_of = Dict{Float64,String}(), Dict{Float64,Float64}()
+    if too_sparse
+        resize!(eq.time_slice, 0)
+    else
+        @assert length(eq.vacuum_toroidal_field.b0) == length(t1) "$primary b0 has $(length(eq.vacuum_toroidal_field.b0)) entries for $(length(t1)) times"
+        for (t, b0) in zip(t1, eq.vacuum_toroidal_field.b0)
+            tree_of[t] = String(primary)
+            b0_of[t] = b0
+        end
+    end
+    b0_fb = Dict{Float64,Float64}(zip(dd_fb.equilibrium.time, dd_fb.equilibrium.vacuum_toroidal_field.b0))
+    fill_counts = zeros(Int, length(gaps))
+    n_filled = 0
+    for ts in dd_fb.equilibrium.time_slice
+        gi = too_sparse ? 0 : findfirst(g -> g[1] < ts.time < g[2], gaps)
+        gi === nothing && continue
+        push!(eq.time_slice, deepcopy(ts))
+        tree_of[ts.time] = String(fallback)
+        b0_of[ts.time] = b0_fb[ts.time]
+        gi > 0 && (fill_counts[gi] += 1)
+        n_filled += 1
+    end
+    if n_filled == 0
+        @warn "$fallback has no slices inside the gaps of $primary"
+        return unmerged(; gaps, checks)
+    end
+
+    sort!(eq.time_slice; by=ts -> ts.time)
+    eq.time = [ts.time for ts in eq.time_slice]
+    eq.vacuum_toroidal_field.b0 = [b0_of[t] for t in eq.time]
+    eq.code.name = "$(primary)+$(fallback)"
+    return unmerged(; gaps, checks, fill_counts, slice_trees=[tree_of[ts.time] for ts in eq.time_slice])
 end
 
 """

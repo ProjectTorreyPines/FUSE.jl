@@ -28,6 +28,19 @@ function gpec_solve(actor::ActorGPEC)
 end
 
 """
+    gpec_local_stability(actor::ActorGPEC)
+
+Local Mercier and ballooning stability of each flux surface of the equilibrium of the last GPEC run
+"""
+function gpec_local_stability(actor::ActorGPEC)
+    par = actor.par
+    logger = par.verbose ? Logging.current_logger() : LoggingExtras.MinLevelLogger(Logging.current_logger(), Logging.Warn)
+    return Logging.with_logger(logger) do
+        return GPEC.solve(GPEC.LocalStabilityProblem(actor.ffs.equil; alpha_boundary_scan=false), GPEC.Ballooning(); par.verbose)
+    end
+end
+
+"""
     least_stable_energies(ffs)
 
 `n => δW` of the least-stable (minimum real part) free-boundary total energy for each toroidal mode number n
