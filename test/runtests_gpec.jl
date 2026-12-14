@@ -20,4 +20,14 @@ using Test
     @test mode.n_tor == 1
     @test mode.energy_perturbed == actor.δW[1].second
     @test isfinite(mode.energy_perturbed)
+
+    # the Riccati integrator gives the same δW as the default Forward one
+    @test act.ActorGPEC.integrator == :forward
+    riccati = FUSE.ActorGPEC(deepcopy(dd), act; integrator=:riccati)
+    @test riccati.δW[1].first == 1
+    @test riccati.δW[1].second ≈ actor.δW[1].second rtol = 1e-3
+
+    # the default poloidal harmonic range is converged: widening it barely changes δW
+    wide = FUSE.ActorGPEC(deepcopy(dd), act; delta_mlow=8, delta_mhigh=8)
+    @test wide.δW[1].second ≈ actor.δW[1].second rtol = 1e-2
 end

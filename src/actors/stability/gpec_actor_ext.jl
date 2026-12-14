@@ -20,9 +20,10 @@ function gpec_solve(actor::ActorGPEC)
 
         wall = par.wall == :nowall ? nothing : GPEC.Vacuum.ConformalWall(; standoff_fraction=par.wall_standoff_fraction)
         problem = GPEC.ForceBalanceProblem(equil; nn=par.nn_low:par.nn_high, wall, vac_flag=true, par.qlow,
-            par.dW_edge_scan_start, par.truncate_at_dW_peak)
+            par.delta_mlow, par.delta_mhigh, par.dW_edge_scan_start, par.truncate_at_dW_peak)
 
-        return GPEC.solve(problem, GPEC.Riccati(); par.verbose)
+        integrator = par.integrator == :forward ? GPEC.Forward() : GPEC.Riccati()
+        return GPEC.solve(problem, integrator; par.verbose)
     end
 end
 

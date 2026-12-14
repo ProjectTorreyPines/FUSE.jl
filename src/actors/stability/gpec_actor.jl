@@ -12,7 +12,22 @@
     qlow::Entry{T} = Entry{T}("-", "Integration starts at the outermost crossing of q = qlow (no effect if q ≥ qlow everywhere)"; default=0.0)
     mpsi::Entry{Int} = Entry{Int}("-", "Number of radial grid intervals (0 selects GPEC's automatic grid)"; default=0)
     mtheta::Entry{Int} = Entry{Int}("-", "Number of poloidal grid points"; default=512)
+    delta_mlow::Entry{Int} = Entry{Int}(
+        "-",
+        "Extra poloidal harmonics below GPEC's base range mlow = min(nlow·qmin, 0) - 4";
+        default=4,
+        check=x -> @assert x >= 0 "must be: delta_mlow >= 0")
+    delta_mhigh::Entry{Int} = Entry{Int}(
+        "-",
+        "Extends GPEC's base range mhigh = nhigh·qmax by 2·delta_mhigh harmonics; the base range leaves out the harmonic resonant just outside the edge, which drives the external kink";
+        default=4,
+        check=x -> @assert x >= 0 "must be: delta_mhigh >= 0")
     jac_type::Switch{Symbol} = Switch{Symbol}([:hamada, :pest, :equal_arc, :boozer, :park], "-", "Flux coordinate Jacobian"; default=:hamada)
+    integrator::Switch{Symbol} = Switch{Symbol}(
+        [:forward, :riccati],
+        "-",
+        "Euler-Lagrange integrator: `:forward` (runtime ~n³) or `:riccati`, which also builds the tearing Δ′ matrix (runtime ~n⁶)";
+        default=:forward)
     wall::Switch{Symbol} = Switch{Symbol}([:nowall, :conformal], "-", "Ideal conducting wall"; default=:nowall)
     wall_standoff_fraction::Entry{T} =
         Entry{T}("-", "Conformal wall distance from the plasma in units of the minor radius 0.5(max R - min R); used only by `wall = :conformal`")
