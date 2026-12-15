@@ -131,6 +131,7 @@ include(joinpath("actors", "hcd", "neutral_fueling_actor.jl"))
 include(joinpath("actors", "hcd", "sawteeth_source_actor.jl"))
 include(joinpath("actors", "hcd", "sources_actor.jl"))
 
+include(joinpath("actors", "pedestal", "pedestal_ti_split.jl"))
 include(joinpath("actors", "pedestal", "analytic_pedestal_actor.jl"))
 include(joinpath("actors", "pedestal", "EPED_actor.jl"))
 include(joinpath("actors", "pedestal", "WPED_actor.jl"))
@@ -178,9 +179,11 @@ include(joinpath("actors", "wall_loading", "corerad_hf_actor.jl"))
 
 include(joinpath("actors", "sol", "sol_box_actor.jl"))
 include(joinpath("actors", "sol", "solps_nn_actor.jl"))
+include(joinpath("actors", "sol", "solwidth_actor.jl"))
 include(joinpath("actors", "sol", "sol_actor.jl"))
 
 # NOTE: compound actors should be defined last
+include(joinpath("actors", "compound", "sol_pedestal_actor.jl"))
 include(joinpath("actors", "compound", "stationary_plasma_actor.jl"))
 include(joinpath("actors", "compound", "dynamic_plasma_actor.jl"))
 include(joinpath("actors", "compound", "whole_facility_actor.jl"))
