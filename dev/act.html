@@ -8,7 +8,10 @@
 │  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.rho_nml'>rho_nml</a>
 │  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.rho_ped'>rho_ped</a>
 │  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.T_ratio_pedestal'>T_ratio_pedestal</a>
-│  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.Te_sep'>Te_sep</a>
+│  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.Te_sep'>Te_sep</a>  [eV]
+│  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.Ti_sep'>Ti_sep</a>  [eV]
+│  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.Ti_ped_model'>Ti_ped_model</a>
+│  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.fingerprint_mode'>fingerprint_mode</a>
 │  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.ip_from'>ip_from</a>
 │  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.βn_from'>βn_from</a>
 │  ├─ <a href='act_details.html#act.ActorAnalyticPedestal.ne_from'>ne_from</a>
@@ -127,7 +130,10 @@
 │  ├─ <a href='act_details.html#act.ActorEPED.rho_nml'>rho_nml</a>
 │  ├─ <a href='act_details.html#act.ActorEPED.rho_ped'>rho_ped</a>
 │  ├─ <a href='act_details.html#act.ActorEPED.T_ratio_pedestal'>T_ratio_pedestal</a>
-│  ├─ <a href='act_details.html#act.ActorEPED.Te_sep'>Te_sep</a>
+│  ├─ <a href='act_details.html#act.ActorEPED.Te_sep'>Te_sep</a>  [eV]
+│  ├─ <a href='act_details.html#act.ActorEPED.Ti_sep'>Ti_sep</a>  [eV]
+│  ├─ <a href='act_details.html#act.ActorEPED.Ti_ped_model'>Ti_ped_model</a>
+│  ├─ <a href='act_details.html#act.ActorEPED.fingerprint_mode'>fingerprint_mode</a>
 │  ├─ <a href='act_details.html#act.ActorEPED.ip_from'>ip_from</a>
 │  ├─ <a href='act_details.html#act.ActorEPED.βn_from'>βn_from</a>
 │  ├─ <a href='act_details.html#act.ActorEPED.ne_from'>ne_from</a>
@@ -354,7 +360,10 @@
 │  ├─ <a href='act_details.html#act.ActorPedestal.rho_nml'>rho_nml</a>
 │  ├─ <a href='act_details.html#act.ActorPedestal.rho_ped'>rho_ped</a>
 │  ├─ <a href='act_details.html#act.ActorPedestal.T_ratio_pedestal'>T_ratio_pedestal</a>
-│  ├─ <a href='act_details.html#act.ActorPedestal.Te_sep'>Te_sep</a>
+│  ├─ <a href='act_details.html#act.ActorPedestal.Te_sep'>Te_sep</a>  [eV]
+│  ├─ <a href='act_details.html#act.ActorPedestal.Ti_sep'>Ti_sep</a>  [eV]
+│  ├─ <a href='act_details.html#act.ActorPedestal.Ti_ped_model'>Ti_ped_model</a>
+│  ├─ <a href='act_details.html#act.ActorPedestal.fingerprint_mode'>fingerprint_mode</a>
 │  ├─ <a href='act_details.html#act.ActorPedestal.ip_from'>ip_from</a>
 │  ├─ <a href='act_details.html#act.ActorPedestal.βn_from'>βn_from</a>
 │  ├─ <a href='act_details.html#act.ActorPedestal.ne_from'>ne_from</a>
@@ -444,6 +453,13 @@
 │  ├─ <a href='act_details.html#act.ActorSOLPSNN.warn_out_of_bounds'>warn_out_of_bounds</a>
 │  ├─ <a href='act_details.html#act.ActorSOLPSNN.do_plot'>do_plot</a>
 │  └─ <a href='act_details.html#act.ActorSOLPSNN.verbose'>verbose</a>
+├─ <span class="sgr1">ActorSOLPedestal</span>
+│  ├─ <a href='act_details.html#act.ActorSOLPedestal.relaxation'>relaxation</a>
+│  └─ <a href='act_details.html#act.ActorSOLPedestal.max_iterations'>max_iterations</a>
+├─ <span class="sgr1">ActorSOLWidth</span>
+│  ├─ <a href='act_details.html#act.ActorSOLWidth.model'>model</a>
+│  ├─ <a href='act_details.html#act.ActorSOLWidth.solwidth_path'>solwidth_path</a>
+│  └─ <a href='act_details.html#act.ActorSOLWidth.verbose'>verbose</a>
 ├─ <span class="sgr1">ActorSawteethSource</span>
 │  ├─ <a href='act_details.html#act.ActorSawteethSource.flat_factor'>flat_factor</a>
 │  ├─ <a href='act_details.html#act.ActorSawteethSource.period'>period</a>  [s]
@@ -492,6 +508,7 @@
 ├─ <span class="sgr1">ActorStationaryPlasma</span>
 │  ├─ <a href='act_details.html#act.ActorStationaryPlasma.max_iterations'>max_iterations</a>
 │  ├─ <a href='act_details.html#act.ActorStationaryPlasma.convergence_error'>convergence_error</a>
+│  ├─ <a href='act_details.html#act.ActorStationaryPlasma.couple_sol'>couple_sol</a>
 │  ├─ <a href='act_details.html#act.ActorStationaryPlasma.do_plot'>do_plot</a>
 │  └─ <a href='act_details.html#act.ActorStationaryPlasma.verbose'>verbose</a>
 ├─ <span class="sgr1">ActorSteadyStateCurrent</span>
@@ -590,7 +607,10 @@
 │  ├─ <a href='act_details.html#act.ActorWPED.rho_nml'>rho_nml</a>
 │  ├─ <a href='act_details.html#act.ActorWPED.rho_ped'>rho_ped</a>
 │  ├─ <a href='act_details.html#act.ActorWPED.T_ratio_pedestal'>T_ratio_pedestal</a>
-│  ├─ <a href='act_details.html#act.ActorWPED.Te_sep'>Te_sep</a>
+│  ├─ <a href='act_details.html#act.ActorWPED.Te_sep'>Te_sep</a>  [eV]
+│  ├─ <a href='act_details.html#act.ActorWPED.Ti_sep'>Ti_sep</a>  [eV]
+│  ├─ <a href='act_details.html#act.ActorWPED.Ti_ped_model'>Ti_ped_model</a>
+│  ├─ <a href='act_details.html#act.ActorWPED.fingerprint_mode'>fingerprint_mode</a>
 │  ├─ <a href='act_details.html#act.ActorWPED.ip_from'>ip_from</a>
 │  ├─ <a href='act_details.html#act.ActorWPED.βn_from'>βn_from</a>
 │  ├─ <a href='act_details.html#act.ActorWPED.ne_from'>ne_from</a>
@@ -605,4 +625,4 @@
    ├─ <a href='act_details.html#act.ActorZMQ.timeout_ms'>timeout_ms</a>  [ms]
    ├─ <a href='act_details.html#act.ActorZMQ.enabled'>enabled</a>
    └─ <a href='act_details.html#act.ActorZMQ.exit_on_timeout'>exit_on_timeout</a>
-</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="ini.html">« <code>ini</code> Parameters</a><a class="docs-footer-nextpage" href="develop.html">Development »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 15 December 2026 03:10">Tuesday 15 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="ini.html">« <code>ini</code> Parameters</a><a class="docs-footer-nextpage" href="develop.html">Development »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 15 December 2026 19:26">Tuesday 15 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
