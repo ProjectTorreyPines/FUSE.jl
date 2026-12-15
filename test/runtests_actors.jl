@@ -211,11 +211,11 @@ end
             # iteration. Only X is escalated: MARS's own flag is `NONCON = NXDEV` (pams.f),
             # with the X+Y sum commented out, so a large Y is routine even in runs that
             # reproduce published results.
-            nx, ny = FUSE.check_MARS_convergence(joinpath(run_dir, "log_mars"))
+            nx, ny = FUSE.MARS.check_MARS_convergence(joinpath(run_dir, "log_mars"))
             @test nx isa Integer && nx >= 0
             @test ny isa Integer && ny >= 0
             # missing log must warn and return nothing, not throw
-            @test FUSE.check_MARS_convergence(joinpath(run_dir, "no_such_log")) === nothing
+            @test FUSE.MARS.check_MARS_convergence(joinpath(run_dir, "no_such_log")) === nothing
         end
 
         @testset "MARS outputs in dd.mhd_linear" begin
@@ -299,7 +299,7 @@ end
             # separate thing. Row 4 is the only one where the wall sits at an interior index
             # while the computational boundary stays at NV -- that cannot be expressed with NV
             # alone, which is why the extra surface (num_surfaces=2) is required there.
-            NW = get(FUSE.julia_grep(["NW"], joinpath(run_dir, "log_chease"); extract_values=true), "NW", nothing)
+            NW = get(FUSE.MARS.julia_grep(["NW"], joinpath(run_dir, "log_chease"); extract_values=true), "NW", nothing)
             @test NW !== nothing   # the last CHEASE run had a wall, so NW must be reported
 
             p = act.ActorMars

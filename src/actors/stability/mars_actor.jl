@@ -1,12 +1,7 @@
 using Interpolations
 import CHEASE
-using MARS: MARSnamelist, MarsOverrides, MarsModeStructure, MarsOutputs,
-    apply_overrides!, write_MARS_namelist, write_profile_IN,
-    read_MARS_eigenfunction, fix_axis_regularity!, read_MARS_geometry, mars_flux_surface_RZ,
-    parse_MARS_results, check_MARS_convergence, check_MARS_finished, julia_grep,
-    read_OUTVMAR, read_OUTRMAR_header, coil_feed_params, fit_coil_surface,
-    calculate_MARS_coil_current, read_MARS_iteration_history, read_MARS_inversion_error,
-    find_eigenvalue_plateau, mode_edge_metrics
+import MARS
+using MARS: MARSnamelist, MarsOverrides
 
 """
 MARS FEEDBACK `INCFEED` for each `par.feedback` mode (MARS manual Table 9). `INCFEED=0` makes
@@ -169,7 +164,7 @@ mutable struct ActorMars{D,P} <: SingleAbstractActor{D,P}
     par::OverrideParameters{P,FUSEparameters__ActorMars{P}}
     chease_inputs::Union{Nothing,CHEASE.CHEASEnamelist}
     mars_inputs::Union{Nothing,MARSnamelist}
-    mars_outputs::Union{Nothing,MarsOutputs}
+    mars_outputs::Union{Nothing,MARS.MarsOutputs}
     search::Union{Nothing,NamedTuple}
 
     function ActorMars(
@@ -213,7 +208,7 @@ mutable struct ActorMars{D,P} <: SingleAbstractActor{D,P}
         # -------------------------
         # Namelist entries an actor parameter owns: the actor sets them itself (in run_MARS), so
         # a mars_overrides value would be silently discarded. Checked across every block, since
-        # apply_overrides! files an unknown key into that block's `extras` and would write it
+        # MARS.apply_overrides! files an unknown key into that block's `extras` and would write it
         # into the wrong namelist group instead of failing.
         par_owned = (NCONVCS=:mars_coord, TALPHA1=:growth_rate_guess, INCFEED=:feedback)
         for block in fieldnames(MarsOverrides), (k, owner) in pairs(par_owned)
@@ -235,7 +230,7 @@ mutable struct ActorMars{D,P} <: SingleAbstractActor{D,P}
                       "coil_current derives it. Use one or the other.")
         end
         mars_nl = mars_inputs === nothing ? MARSnamelist() : mars_inputs
-        apply_overrides!(mars_nl, mars_overrides)
+        MARS.apply_overrides!(mars_nl, mars_overrides)
 
         # ------------------------- 
         # Final actor construction
@@ -568,7 +563,7 @@ function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
 
     # basic checks on CHEASE output. Key names below match CHEASE's own log labels
     keys = ["GEXP", "Q_ZERO", "Q AT 95% FLUX SURFACE", "Q_EDGE", "TOTAL CURRENT"]
-    info = julia_grep(keys, "log_chease"; extract_values=true)
+    info = MARS.julia_grep(keys, "log_chease"; extract_values=true)
     @info "CHEASE equilibrium summary" βN = get(info, "GEXP", missing) Ip_A = get(info, "TOTAL CURRENT", missing) q0 = get(info, "Q_ZERO", missing) q95 = get(info, "Q AT 95% FLUX SURFACE", missing) q_edge = get(info, "Q_EDGE", missing)
 
     # The vacuum mesh, as soon as CHEASE has produced it. This is the only mesh figure a
@@ -624,7 +619,7 @@ function run_MARS(dd::IMAS.DD, par, mars_namelist)
     setfield!(mars_namelist.REORBIT, :NREORBIT, par.num_orbits)
 
     # Write final MARS namelist into run directory for MARS execution
-    write_MARS_namelist(mars_namelist, "RUN.IN")
+    MARS.write_MARS_namelist(mars_namelist, "RUN.IN")
 
     # Determine which profiles to pull from dd, i.e. experiment
     write_exp_profiles(dd, mars_namelist)
@@ -671,7 +666,7 @@ function run_MARS(dd::IMAS.DD, par, mars_namelist)
 
     # MARS signals failure through its STOP line, not the exit status, and leaves the previous
     # run's *.OUT in place when it aborts — check before reading anything back.
-    check_MARS_finished("log_mars")
+    MARS.check_MARS_finished("log_mars")
     # A namelist MARS cannot read is reported, then MARS still ends with STOP NORMAL (marsq.f:4157)
     any(contains("ERROR AT NAMELIST READ"), eachline("log_mars")) && error("MARS could not read RUN.IN — see log_mars")
 
@@ -683,12 +678,12 @@ function run_MARS(dd::IMAS.DD, par, mars_namelist)
               "response run); dd.mhd_linear will get the mode structure but no growth rate/frequency."
         iter, growth, freq = -1, NaN, NaN
     else
-        iter, growth, freq = parse_MARS_results("RESULT.OUT")
+        iter, growth, freq = MARS.parse_MARS_results("RESULT.OUT")
         @info "MARS iterations = $iter"
         @info "Growth rate = $growth"
         @info "Frequency = $freq"
     end
-    check_MARS_convergence("log_mars")
+    MARS.check_MARS_convergence("log_mars")
 
     # Collect results for storage into dd.mhd_linear (see _finalize).
     # growth/freq are Re(γ)·τ_A and Im(γ)·τ_A, normalized to the Alfvén time.
@@ -699,10 +694,10 @@ function run_MARS(dd::IMAS.DD, par, mars_namelist)
     # and the radial grid s (RMZM_F.OUT, written by MARS on the first parameter pass).
     mode = nothing
     if isfile("XPLASMA.OUT") && isfile("RMZM_F.OUT")
-        m_pol, xi1, xi2, xi3 = read_MARS_eigenfunction("XPLASMA.OUT")
+        m_pol, xi1, xi2, xi3 = MARS.read_MARS_eigenfunction("XPLASMA.OUT")
         # XPLASMA.OUT zeroes its first radial row for every harmonic, but ξ¹ ∝ s^(|m|-1) means
-        # |m|=1 is finite on axis — see fix_axis_regularity! for the evidence and provenance.
-        fixed_m = fix_axis_regularity!(m_pol, xi1)
+        # |m|=1 is finite on axis — see MARS.fix_axis_regularity! for the evidence and provenance.
+        fixed_m = MARS.fix_axis_regularity!(m_pol, xi1)
         if !isempty(fixed_m)
             @warn "Corrected on-axis displacement for m=$fixed_m: XPLASMA.OUT writes 0 at s=0 for " *
                   "all harmonics, but ξ¹ ∝ s^(|m|-1) leaves |m|=1 finite there (VPLASMA's v¹, which " *
@@ -710,30 +705,30 @@ function run_MARS(dd::IMAS.DD, par, mars_namelist)
                   "the adjacent radial point into s=0, as RZplot/MacReadVPLASMA.m:41 does. " *
                   "dd.mhd_linear therefore differs from XPLASMA.OUT in exactly these $(length(fixed_m)) point(s)."
         end
-        s, R0EXP, RM, ZM, Ns1, s_full, B0EXP = read_MARS_geometry("RMZM_F.OUT")
-        chi, R, Z = mars_flux_surface_RZ(RM, ZM, R0EXP, Ns1)
+        s, R0EXP, RM, ZM, Ns1, s_full, B0EXP = MARS.read_MARS_geometry("RMZM_F.OUT")
+        chi, R, Z = MARS.mars_flux_surface_RZ(RM, ZM, R0EXP, Ns1)
         v1 = v2 = v3 = nothing
         if isfile("VPLASMA.OUT")
-            _, v1, v2, v3 = read_MARS_eigenfunction("VPLASMA.OUT")
+            _, v1, v2, v3 = MARS.read_MARS_eigenfunction("VPLASMA.OUT")
         end
         # Perturbed magnetic field. BPLASMA.OUT has NO equilibrium block (unlike X/VPLASMA)
         # and spans plasma+vacuum. MARS writes it B0EXP-normalized; scale to Tesla for dd.
         b1 = b2 = b3 = nothing
         if isfile("BPLASMA.OUT")
-            _, b1, b2, b3 = read_MARS_eigenfunction("BPLASMA.OUT"; has_equilibrium_block=false)
+            _, b1, b2, b3 = MARS.read_MARS_eigenfunction("BPLASMA.OUT"; has_equilibrium_block=false)
             b1 .*= B0EXP
             b2 .*= B0EXP
             b3 .*= B0EXP
         end
-        mode = MarsModeStructure(s, m_pol, xi1, xi2, xi3, v1, v2, v3, b1, b2, b3, s_full, chi, R, Z)
+        mode = MARS.MarsModeStructure(s, m_pol, xi1, xi2, xi3, v1, v2, v3, b1, b2, b3, s_full, chi, R, Z)
     else
         @info "XPLASMA.OUT and/or RMZM_F.OUT not found; mode structure will not be stored in dd."
     end
 
     # NITMAX iterations means MARS's own convergence test never passed (iter = -1: no eigenvalue)
     converged = 0 <= iter < mars_namelist.BASIC.NITMAX
-    λ, d = read_MARS_iteration_history("log_mars")
-    return MarsOutputs(n_tor, iter, growth, freq, ideal, mode, converged, λ, d, read_MARS_inversion_error("log_mars"))
+    λ, d = MARS.read_MARS_iteration_history("log_mars")
+    return MARS.MarsOutputs(n_tor, iter, growth, freq, ideal, mode, converged, λ, d, MARS.read_MARS_inversion_error("log_mars"))
 end
 
 
@@ -810,13 +805,13 @@ end
 
 
 """
-    store_mode_scalars!(mode, out::MarsOutputs, τA0::Real)
+    store_mode_scalars!(mode, out::MARS.MarsOutputs, τA0::Real)
 
 Store the MARS eigenvalue scalars into one `toroidal_mode`: toroidal mode number, and
 growth rate / frequency converted from MARS's Alfvén-normalized eigenvalue to SI using
 the on-axis Alfvén time `τA0`.
 """
-function store_mode_scalars!(mode, out::MarsOutputs, τA0::Real)
+function store_mode_scalars!(mode, out::MARS.MarsOutputs, τA0::Real)
     mode.n_tor = out.n_tor
     # A linear response run has no eigenvalue (empty RESULT.OUT -> NaN in run_MARS): leave
     # growthrate/frequency unset rather than writing NaN into dd.
@@ -898,7 +893,7 @@ end
 
 
 """
-    store_mode_structure!(mode, ms::MarsModeStructure, τA_profile::AbstractVector; grid_type=nothing)
+    store_mode_structure!(mode, ms::MARS.MarsModeStructure, τA_profile::AbstractVector; grid_type=nothing)
 
 Store the MARS eigenfunction into `mode.plasma`: the `(s, m)` harmonic grid, the Alfvén-time
 profile, the real-space `R(s,χ)`/`Z(s,χ)` geometry used for R,Z-space plotting, the
@@ -908,7 +903,7 @@ displacement harmonics (perpendicular/parallel), and the perturbed velocity when
 `grid_type` is the `(index, name)` pair from [`mars_grid_type`](@ref); when `nothing`, the DD
 `grid_type` is left unset rather than asserting an unverified poloidal-angle convention.
 """
-function store_mode_structure!(mode, ms::MarsModeStructure, τA_profile::AbstractVector; grid_type=nothing)
+function store_mode_structure!(mode, ms::MARS.MarsModeStructure, τA_profile::AbstractVector; grid_type=nothing)
     pl = mode.plasma
 
     # radial label s = sqrt(ψ_norm) (dim1), poloidal Fourier modes m (dim2).
@@ -1149,7 +1144,7 @@ function configure_wall!(mars_namelist, par; ifeed=nothing)
         # So we sift through log_chease for every RW index and drop the coil surface from that set;
         # the remaining NW is what should go into MARS as IWALL.
         RW = unique(parse(Float64, m[1]) for m in eachmatch(r"RW\(J\)=\s*(\S+)", read("log_chease", String)))
-        s = read_OUTVMAR("OUTVMAR")[1]
+        s = MARS.read_OUTVMAR("OUTVMAR")[1]
         NW = setdiff([argmin(abs.(s .- rw)) for rw in RW if 1 < rw < maximum(RW)], ifeed)
         length(NW) == n_walls ||
             error("expected $n_walls wall surface(s) in CHEASE's vacuum mesh after excluding the coil " *
@@ -1158,7 +1153,7 @@ function configure_wall!(mars_namelist, par; ifeed=nothing)
         @info "Setting IWALL from CHEASE wall index NW = $(NW[1]) (log_chease RW, coil surface IFEED=$ifeed excluded)"
         isempty(iwall) ? push!(iwall, NW[1]) : (iwall[1] = NW[1])
     elseif isfile("log_chease")
-        NW_dict = julia_grep(["NW"], "log_chease"; extract_values=true)
+        NW_dict = MARS.julia_grep(["NW"], "log_chease"; extract_values=true)
         if haskey(NW_dict, "NW")
             NW = NW_dict["NW"]
             @info "Setting IWALL from CHEASE wall index NW = $NW (log_chease)"
@@ -1216,10 +1211,10 @@ Called by [`configure_feedback!`](@ref), which owns `INCFEED` and the checks aro
 function configure_coils!(mars_namelist, dd::IMAS.DD, par)
     par.feedback == :none && return nothing
     coils = coil_endpoints(dd, par)
-    s, R, Z = read_OUTVMAR("OUTVMAR")
-    R0EXP, R00, Z00 = read_OUTRMAR_header("OUTRMAR")
+    s, R, Z = MARS.read_OUTVMAR("OUTVMAR")
+    R0EXP, R00, Z00 = MARS.read_OUTRMAR_header("OUTRMAR")
     surfaces = 2:min(mars_namelist.BASIC.NV, length(s))
-    IFEED, FCCHI, FWCHI, dist = coil_feed_params(R, Z, R0EXP, coils;
+    IFEED, FCCHI, FWCHI, dist = MARS.coil_feed_params(R, Z, R0EXP, coils;
         nconvcs=mars_nconvcs(par.mars_coord), origin=(R00, Z00), surfaces)
 
     fb = mars_namelist.FEEDBACK
@@ -1279,8 +1274,8 @@ from [`configure_coils!`](@ref) once the coil surface has been located.
 """
 function plot_vacuum_mesh(par, coils, nv::Int; ifeed=nothing, zoom::Bool=false,
     title::AbstractString="CHEASE vacuum mesh", name::AbstractString="chease_vacuum_mesh")
-    s, R, Z = read_OUTVMAR("OUTVMAR")
-    R0EXP, = read_OUTRMAR_header("OUTRMAR")
+    s, R, Z = MARS.read_OUTVMAR("OUTVMAR")
+    R0EXP, = MARS.read_OUTRMAR_header("OUTRMAR")
     last_surf = min(nv, length(s))
     Rm, Zm = R[1:last_surf, :] .* R0EXP, Z[1:last_surf, :] .* R0EXP
     wrap = [1:size(Rm, 2); 1]
@@ -1358,7 +1353,7 @@ function configure_coil_current!(mars_namelist, dd::IMAS.DD, par)
 
     amp = map(1:ncoil) do k
         g = isempty(geom) ? (; phi_centres=nothing, dphi=nothing, turns=1.0) : geom[k]
-        calculate_MARS_coil_current(par.coil_current, R0, B0; n=n_tor, g.phi_centres, g.dphi, pattern, g.turns)
+        MARS.calculate_MARS_coil_current(par.coil_current, R0, B0; n=n_tor, g.phi_centres, g.dphi, pattern, g.turns)
     end
     fb.FEEDI = amp .* cis.(deg2rad.(phases))
     @info "Coil current: $(par.coil_current) A -> FEEDI" FEEDI = round.(fb.FEEDI; sigdigits=5) n_tor turns = isempty(geom) ? 1.0 : [g.turns for g in geom] dphi_deg = isempty(geom) ? missing : round.(rad2deg.([g.dphi for g in geom]); digits=2)
@@ -1387,7 +1382,7 @@ then the checks MARS itself only makes once it is running:
 
 `ISENS` is set to `IFEED`, not left alone: MARS defaults `ISENS(0)` to `IFEED` itself
 (`feedback.f:76`, manual Table 9 "IFEED,0"), but `ISENS` is in the namelist (`newrun.inc:18`)
-and `write_MARS_namelist` emits every field, so `RUN.IN` always carries an `ISENS` that is read
+and `MARS.write_MARS_namelist` emits every field, so `RUN.IN` always carries an `ISENS` that is read
 *after* that default and overwrites it — leaving it would stop MARS with `ISENS(0)`
 (`feedback.f:151`) whenever the coil surface is more than one mesh row from it.
 """
@@ -1437,7 +1432,7 @@ real shift σ above the largest growth rate the most unstable mode is the eigenv
     `search_shift_factor·γ`, so that it is certifiably the most unstable. Nothing accepted:
     rerun at `search_shift_weak`; still nothing means no unstable mode was found.
 
-Returns the `MarsOutputs` of the accepted run, with `growthrate`/`frequency` set to the accepted
+Returns the `MARS.MarsOutputs` of the accepted run, with `growthrate`/`frequency` set to the accepted
 eigenvalue (the plateau value for a plateau; NaN, and no mode structure, when no mode was found),
 and a named tuple with `status` (`converged`, `plateau`, `polished`, `core_dominated` (the mode
 peaks inside ψN = `search_psin_core`; reported, not discarded), `stable` or `nan`), `gamma`,
@@ -1464,7 +1459,7 @@ function search_most_unstable!(dd::IMAS.DD, par, mars_namelist)
         out = solve(σ)
         λ, d = out.eigenvalue_history, out.shift_distance_history
         dmin = isempty(d) ? NaN : minimum(filter(isfinite, d[max(1, end ÷ 2):end]); init=Inf)
-        pl = find_eigenvalue_plateau(λ)
+        pl = MARS.find_eigenvalue_plateau(λ)
         if out.converged
             return (; status="converged", γ=out.growthrate, ω=out.frequency, out, σ, dmin)
         elseif pl !== nothing && pl.hi >= length(λ) - 1
@@ -1478,7 +1473,7 @@ function search_most_unstable!(dd::IMAS.DD, par, mars_namelist)
         end
     end
     accepted(s) = s.status in ("converged", "plateau", "polished")
-    metrics(s) = s.out.mode === nothing ? (NaN, NaN) : mode_edge_metrics(s.out.mode; psin_edge=par.search_psin_edge)
+    metrics(s) = s.out.mode === nothing ? (NaN, NaN) : MARS.mode_edge_metrics(s.out.mode; psin_edge=par.search_psin_edge)
 
     s = solve_at(σ_start)
     γup = NaN
@@ -1755,7 +1750,7 @@ function write_exp_profiles(dd::IMAS.DD, mars_namelist)
 
             for (file, getter) in outputs
                 profile = getter(profiles) ./ maximum(getter(profiles))
-                write_profile_IN(file, s, profile)
+                MARS.write_profile_IN(file, s, profile)
             end
         else
             push!(from_mars_default, flag)
@@ -1890,7 +1885,7 @@ function write_EXPEQ_file(dd::IMAS.DD, par; plt=nothing)
     # wall (NWALL/IWALL count walls only, see configure_wall!); it only carries the coils (IFEED).
     if par.feedback != :none
         coils = coil_endpoints(dd, par)
-        r_coil, z_coil, x = fit_coil_surface(rb_new, zb_new, coils)
+        r_coil, z_coil, x = MARS.fit_coil_surface(rb_new, zb_new, coils)
         @info "Coil surface: shift (ΔR, ΔZ) = $(round.(x[1:2]; digits=4)) m, stretch (R, Z) = $(round.(x[3:4]; digits=4))"
         push!(chease_struct.r_surfaces, r_coil)
         push!(chease_struct.z_surfaces, z_coil)
@@ -2073,15 +2068,25 @@ Pick the surface exactly one way:
 With `n_tor` given, `q` is interpolated from `dd.equilibrium` at that `s` and the resonant
 harmonic `m = n·q` is reported along with the nearest stored harmonic's amplitude.
 
-Returns a NamedTuple `(; m, b1, s, region, q, m_resonant, b1_resonant, m_nearest)`; `q` and the
-resonant entries are `nothing` when `n_tor` is not given.
+Returns a NamedTuple `(; m, b1, bn, s, region, angle, q, m_resonant, b1_resonant, bn_resonant, m_nearest)`;
+`q` and the resonant entries are `nothing` when `n_tor` is not given.
 
-NOTE `b1` is the CONTRAVARIANT radial component in CHEASE's coordinate system — equal-arc with
-the default `NER=1, NEGP=-1`, which `mode.*.grid_type` records. It is neither the physical
-normal field (in Tesla per unit area) nor a straight-field-line spectrum; resonant amplitudes
-are conventionally quoted in SFL (MARS manual §5.4).
+`b1` is MARS's Jacobian-weighted radial field `b¹ = J b·∇s = R √g_χχ b_n` (MARS manual; lengths
+normalized by R0EXP, field in T since `run_MARS` scales BPLASMA by B0EXP). With `angle=nothing` it is returned as stored, in the angle MARS ran in (`mode.*.grid_type`:
+equal-arc for CHEASE NER=1/NEGP=-1, geometric for `mars_coord=:transfer`), and `bn` is `nothing`.
+
+`angle` re-expands on another poloidal angle θ, using the MARS surface geometry in
+`run_dir/RMZM_F.OUT` (`run_dir` = the actor's `save_dir`):
+  - `:Geom` : θ = atan2(Z-Z_axis, R-R_axis), the cylindrical angle (the locking model's)
+  - `:EA`   : equal arc length
+  - `:SFL`  : PEST straight-field-line angle, J ∝ R² — plasma surfaces only, since CHEASE's
+              vacuum surfaces are not flux surfaces
+EA and SFL are zeroed at the outboard midplane (geometric θ = 0). Then `b1` is b¹ in the new
+coordinates (b¹ carries J, so b¹_θ = b¹_χ dχ/dθ), and `bn` is the PHYSICAL normal field
+b_n = b¹/(R √g_χχ) [T], both as harmonics `exp(i m θ)`.
 """
-function ef_at_surface(dd::IMAS.DD; s_target=nothing, ifeed=nothing, n_tor=nothing, mode_index::Int=1)
+function ef_at_surface(dd::IMAS.DD; s_target=nothing, ifeed=nothing, n_tor=nothing, mode_index::Int=1,
+                       angle=nothing, run_dir=nothing)
     count(!isnothing, (s_target, ifeed)) == 1 ||
         error("give exactly one of s_target= or ifeed=")
 
@@ -2116,7 +2121,58 @@ function ef_at_surface(dd::IMAS.DD; s_target=nothing, ifeed=nothing, n_tor=nothi
 
     s = blk.s[row]
     b1 = blk.b[row, :]
-    q = m_res = b_res = m_near = nothing
+    bn = nothing
+    if angle !== nothing
+        angle in (:SFL, :EA, :Geom) || error("angle must be :SFL, :EA or :Geom, got $(repr(angle))")
+        run_dir === nothing && error("angle=$(repr(angle)) needs run_dir= (the MARS run directory holding RMZM_F.OUT)")
+        _, _, RM, ZM, _, s_full, _ = MARS.read_MARS_geometry(joinpath(run_dir, "RMZM_F.OUT"))
+        i = argmin(abs.(s_full .- s))
+        abs(s_full[i] - s) < 1e-6 || error("s=$s is not a RMZM_F.OUT surface (nearest $(s_full[i])): MARS NV != CHEASE NV?")
+        angle == :SFL && s_full[i] > 1 + 1e-9 &&
+            error("angle=:SFL is undefined at s=$s: CHEASE's vacuum surfaces are not flux surfaces")
+
+        # surfaces on MARS's own uniform χ grid (normalized by R0EXP); same χ as the b harmonics
+        nχ = 1024
+        χ = 2π .* (0:nχ-1) ./ nχ
+        W = [(k == 0 ? 1.0 : 2.0) * cis(k * c) for c in χ, k in 0:size(RM, 2)-1]
+        surf(j) = (real.(W * RM[j, :]), real.(W * ZM[j, :]))
+        ∂χ(f) = (circshift(f, -1) .- circshift(f, 1)) .* (nχ / 4π)
+        R, Z = surf(i)
+        Rχ, Zχ = ∂χ(R), ∂χ(Z)
+
+        # geometric angle about the axis, unwrapped; it also fixes orientation and the origin
+        R00, Z00 = real(RM[1, 1]), real(ZM[1, 1])
+        θg = atan.(Z .- Z00, R .- R00)
+        for k in 2:nχ
+            θg[k] -= 2π * round((θg[k] - θg[k-1]) / 2π)
+        end
+        if angle == :Geom
+            θ = θg
+            θχ = ((R .- R00) .* Zχ .- (Z .- Z00) .* Rχ) ./ ((R .- R00) .^ 2 .+ (Z .- Z00) .^ 2)
+        else
+            θχ = if angle == :EA
+                hypot.(Rχ, Zχ)
+            else   # PEST: dθ/dχ ∝ J_χ/R² = |X_s × X_χ|/R
+                j1, j2 = s_full[i+1] > 1 + 1e-9 ? (i - 1, i) : (i - 1, i + 1)
+                (R1, Z1), (R2, Z2) = surf(j1), surf(j2)
+                ds = s_full[j2] - s_full[j1]
+                abs.((R2 .- R1) ./ ds .* Zχ .- (Z2 .- Z1) ./ ds .* Rχ) ./ R
+            end
+            σ = sign(θg[end] - θg[1])                                      # same sense as geometric θ
+            θχ .*= σ * nχ / sum(θχ)                                        # ∮θχ dχ = σ 2π
+            θ = cumsum([0.0; (θχ[1:end-1] .+ θχ[2:end]) ./ 2 .* (2π / nχ)])
+            # origin at the outboard midplane: θ = 0 where the geometric angle is a multiple of 2π
+            t0 = σ * 2π * ceil(σ * θg[1] / 2π)
+            θ .-= IMAS.interp1d(σ .* [θg; θg[1] + σ * 2π], [θ; σ * 2π]).(σ * t0)
+        end
+
+        b1χ = cis.(χ .* transpose(blk.m)) * b1                             # b¹ on the χ grid
+        bnχ = b1χ ./ (R .* hypot.(Rχ, Zχ))                                # b_n [T] (dd's b¹ is already ×B0EXP)
+        E = cis.(-transpose(blk.m) .* θ) ./ nχ                            # (1/2π)∮ ⋯ e^{-imθ} dχ
+        b1 = vec(sum(b1χ .* E; dims=1))                                   # b¹_θ dθ = b¹_χ dχ
+        bn = vec(sum((bnχ .* θχ) .* E; dims=1))
+    end
+    q = m_res = b_res = bn_res = m_near = nothing
     if n_tor !== nothing
         eqt1d = dd.equilibrium.time_slice[].profiles_1d
         s_eq = sqrt.(IMAS.norm01(eqt1d.psi))                 # s = sqrt(ψ_norm)
@@ -2124,8 +2180,10 @@ function ef_at_surface(dd::IMAS.DD; s_target=nothing, ifeed=nothing, n_tor=nothi
         m_res = n_tor * q
         k = argmin(abs.(blk.m .- m_res))
         m_near, b_res = blk.m[k], b1[k]
+        bn === nothing || (bn_res = bn[k])
     end
-    return (; m=blk.m, b1, s, region, q, m_resonant=m_res, b1_resonant=b_res, m_nearest=m_near)
+    return (; m=blk.m, b1, bn, s, region, angle, q, m_resonant=m_res, b1_resonant=b_res, bn_resonant=bn_res,
+            m_nearest=m_near)
 end
 
 #= ======== =#
