@@ -62,8 +62,8 @@ Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor
         "INCFEED cannot be set through mars_overrides. MARS's other modes are out of reach on purpose: most " *
         "use sensor coils (ISENS/NSENS) this actor does not configure"; default=:none)
     coils_RZ::Entry{Vector{Float64}} = Entry{Vector{Float64}}("m",
-        "Poloidal coil segments [R1, Z1, R2, Z2, R1, Z1, ...], four numbers per coil row, used for the fitted " *
-        "coil surface when dd.coils_non_axisymmetric holds no coils"; default=Float64[])
+        "Poloidal coil segments [R1, Z1, R2, Z2, R1, Z1, ...], four numbers per coil row, corresponding to the " *
+        "beginning/end R,Z coords  when dd.coils_non_axisymmetric holds no coils"; default=Float64[])
     coil_set::Entry{String} = Entry{String}("-",
         "Name prefix of the dd.coils_non_axisymmetric coils used for the fitted coil surface (MARS takes one " *
         "coil surface, so one set at a time), e.g. \"I\" or \"C\" for the DIII-D I- or C-coils"; default="I")
@@ -92,9 +92,8 @@ Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor
         "manual §3.6 recommends for a pressure/beta scan, since it best conserves the q-profile " *
         "shape. :fixed_q (NCSCAL=1) instead holds q=QSPEC at radius s=CSSPEC (set both via " *
         "chease_overrides). :none (NCSCAL=4) applies no scaling, so neither Ip nor q is held. " *
-        "NOTE: the manual's fix-qmin variant (NQMIN=1, which auto-locates CSSPEC at the q " *
-        "minimum) is not reachable — NQMIN is absent from CHEASE.jl's CHEASEnamelist, so " *
-        "write_CHEASEnamelist cannot emit it."; default=:none)
+        "The manual's fix-qmin variant is reached by combining :fixed_q with NQMIN=1 via " *
+        "chease_overrides, which auto-locates CSSPEC at the q minimum (CHEASE.jl >= 1.3)."; default=:none)
     beta_fac::Entry{Float64} = Entry{Float64}("-",
         "Pressure scale factor for a beta scan; sets CHEASE's CFBAL namelist parameter. CHEASE applies " *
         "it as RPPF *= CFBAL immediately on READING EXPEQ (chease.f, \"Simple pressure profile scaling ... " *
@@ -158,7 +157,10 @@ Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor
     save_dir::Entry{String} =
         Entry{String}("-", "Directory in which to run CHEASE/MARS. If empty, a temporary directory is created and recorded here so it can be reused (e.g. for restart_equilibrium or run_MHD-only follow-up runs via `save_dir=actor.par.save_dir`)"; default="")
     clear_workdir::Entry{Bool} =
-        Entry{Bool}("-", "Remove the auto-created temporary run directory after the run (ignored when save_dir is provided)"; default=false)
+        Entry{Bool}("-",
+            "Remove the auto-created temporary run directory after the run (ignored when save_dir is " *
+            "provided). The do_plot figures are written into that directory alongside the deck, so " *
+            "clearing it discards them too: set save_dir, or leave this false, to keep them"; default=false)
 end
 
 
@@ -352,7 +354,7 @@ function _step(actor::ActorMars)
     end
 
     # single display of the finished before/after figure (cf. ActorStationaryPlasma)
-    plt !== nothing && display(plt)
+    plt !== nothing && _show_plot(plt, par, "equilibrium_before_after")
 
     # Only auto-clean a directory we created ourselves, and only if requested.
     # When chaining runs that depend on each other's files, set clear_workdir=false.
@@ -427,7 +429,7 @@ function _finalize(actor::ActorMars)
         if par.do_plot
             for quantity in (:xi, :vnormal, :bnormal)
                 _harmonic_profile_series(mode.plasma, quantity) === nothing && continue
-                display(FUSE.Plots.plot(actor; quantity))
+                _show_plot(FUSE.Plots.plot(actor; quantity), par, "mode_$quantity")
             end
         end
     end
@@ -463,9 +465,10 @@ function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
     else
         @info "Clean CHEASE run from dd."
         # extract B0 and R0 for CHEASE normalization and overwrite namelist entries
-        B0, R0 = write_EXPEQ_file(dd, par; plt)
+        B0, R0, NSTTP = write_EXPEQ_file(dd, par; plt)
         setfield!(chease_namelist, :B0EXP, B0)
         setfield!(chease_namelist, :R0EXP, R0)
+        setfield!(chease_namelist, :NSTTP, NSTTP)
     end
    
     # Equilibrium rescaling (NCSCAL), owned by par.current_scaling — see its docstring and
@@ -567,6 +570,23 @@ function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
     keys = ["GEXP", "Q_ZERO", "Q AT 95% FLUX SURFACE", "Q_EDGE", "TOTAL CURRENT"]
     info = julia_grep(keys, "log_chease"; extract_values=true)
     @info "CHEASE equilibrium summary" βN = get(info, "GEXP", missing) Ip_A = get(info, "TOTAL CURRENT", missing) q0 = get(info, "Q_ZERO", missing) q95 = get(info, "Q AT 95% FLUX SURFACE", missing) q_edge = get(info, "Q_EDGE", missing)
+
+    # The vacuum mesh, as soon as CHEASE has produced it. This is the only mesh figure a
+    # CHEASE-only run (run_MHD=false) or a feedback=:none run ever gets: the MARS-side plot lives
+    # in configure_coils!, which run_MARS reaches only with feedback on. IFEED is unknown here —
+    # locating the coil surface is configure_coils!'s job — so the coil surface appears as one of
+    # the grey surfaces, with the coils themselves marked for reference.
+    # Guarded because CHEASE has converged by this point but update_equilibrium_from_chease! has
+    # not yet written its results back to dd: a backend problem must not discard a good equilibrium.
+    if par.do_plot
+        try
+            coils = par.feedback != :none && !isempty(dd.coils_non_axisymmetric.coil) ?
+                    coil_endpoints(dd, par) : nothing
+            plot_vacuum_mesh(par, coils, chease_namelist.NV)
+        catch e
+            @warn "could not plot the CHEASE vacuum mesh; the equilibrium itself is unaffected" exception = e
+        end
+    end
 
     return nothing
 end
@@ -1216,22 +1236,73 @@ function configure_coils!(mars_namelist, dd::IMAS.DD, par)
           "coil ends lie within $(round(maximum(dist); sigdigits=3)) m of the surface"
 
     # vacuum mesh as MARS sees it (surfaces 1:NV, every 8th χ line), with the coil surface IFEED and the coils
-    if par.do_plot
-        Rm, Zm = R[1:last(surfaces), :] .* R0EXP, Z[1:last(surfaces), :] .* R0EXP
-        p = FUSE.Plots.plot(Rm[:, [1:end; 1]]', Zm[:, [1:end; 1]]'; color=:gray, linewidth=0.3, label="",
-            aspect_ratio=:equal, xlabel="R [m]", ylabel="Z [m]", title="MARS vacuum mesh")
-        plot!(p, Rm[:, 1:8:end], Zm[:, 1:8:end]; color=:gray, linewidth=0.3, label="")
-        plot!(p, Rm[1, [1:end; 1]], Zm[1, [1:end; 1]]; color=:black, linewidth=2, label="plasma boundary")
-        plot!(p, Rm[IFEED, [1:end; 1]], Zm[IFEED, [1:end; 1]]; color=:red, linewidth=2, label="coil surface IFEED=$IFEED")
+    par.do_plot && plot_vacuum_mesh(par, coils, mars_namelist.BASIC.NV; ifeed=IFEED, zoom=true,
+        title="MARS vacuum mesh", name="mars_vacuum_mesh")
+    return IFEED
+end
+
+
+"""
+    _show_plot(p, par, name) -> p
+
+Display `p`, and save it as `name.png` in `par.save_dir`, the directory this run executed in.
+
+Saves before displaying: a headless session with no GR workstation throws on `display`, and the
+figure is more useful on disk than the exception is in the log.
+"""
+function _show_plot(p, par, name::AbstractString)
+    # The run directory, not a directory of its own: the figures are artifacts of this run like
+    # datain and log_chease, and keeping them there means a scan cannot overwrite one case's
+    # figures with the next one's. isdir rather than mkpath so a run whose temporary directory
+    # clear_workdir has already removed does not resurrect it to hold nothing but a PNG.
+    if !isempty(par.save_dir) && isdir(par.save_dir)
+        file = joinpath(abspath(par.save_dir), "$name.png")
+        FUSE.Plots.savefig(p, file)
+        @info "Figure saved to $file"
+    end
+    display(p)
+    return p
+end
+
+
+"""
+    plot_vacuum_mesh(par, coils, nv; ifeed=nothing, zoom=false, title, name) -> plot
+
+Draw CHEASE's vacuum mesh from `OUTVMAR`/`OUTRMAR` in the current directory: surfaces `1:nv`
+and every 8th χ line in grey, the plasma boundary in black, the coil surface `ifeed` in red when
+one is given, and the poloidal projection of each row of `coils` in blue. `zoom` crops to the
+coil surface, whose detail the far-field mesh out to `REXT` would otherwise swamp.
+
+Reads the mesh from file rather than taking it as an argument so it can run anywhere CHEASE has
+already written its output: at the end of [`run_CHEASE`](@ref), where no `IFEED` exists yet, and
+from [`configure_coils!`](@ref) once the coil surface has been located.
+"""
+function plot_vacuum_mesh(par, coils, nv::Int; ifeed=nothing, zoom::Bool=false,
+    title::AbstractString="CHEASE vacuum mesh", name::AbstractString="chease_vacuum_mesh")
+    s, R, Z = read_OUTVMAR("OUTVMAR")
+    R0EXP, = read_OUTRMAR_header("OUTRMAR")
+    last_surf = min(nv, length(s))
+    Rm, Zm = R[1:last_surf, :] .* R0EXP, Z[1:last_surf, :] .* R0EXP
+    wrap = [1:size(Rm, 2); 1]
+    p = FUSE.Plots.plot(Rm[:, wrap]', Zm[:, wrap]'; color=:gray, linewidth=0.3, label="",
+        aspect_ratio=:equal, xlabel="R [m]", ylabel="Z [m]",
+        title="$title, surfaces 1:$last_surf", titlefontsize=10)
+    plot!(p, Rm[:, 1:8:end], Zm[:, 1:8:end]; color=:gray, linewidth=0.3, label="")
+    plot!(p, Rm[1, wrap], Zm[1, wrap]; color=:black, linewidth=2, label="plasma boundary")
+    show_feed = ifeed !== nothing && 1 <= ifeed <= last_surf
+    show_feed && plot!(p, Rm[ifeed, wrap], Zm[ifeed, wrap]; color=:red, linewidth=2,
+        label="coil surface IFEED=$ifeed (s=$(round(s[ifeed]; digits=4)))")
+    if coils !== nothing
         for (k, c) in enumerate(eachrow(coils))
             plot!(p, c[[1, 3]], c[[2, 4]]; color=:blue, linewidth=4, label=k == 1 ? "coils" : "")
         end
-        # zoom on the coil surface; the far-field mesh out to REXT would swamp it
-        rc, zc = extrema(Rm[IFEED, :]), extrema(Zm[IFEED, :])
-        pad = 0.25 * max(rc[2] - rc[1], zc[2] - zc[1])
-        display(plot!(p; xlims=(rc[1] - pad, rc[2] + pad), ylims=(zc[1] - pad, zc[2] + pad)))
     end
-    return IFEED
+    if zoom && show_feed
+        rc, zc = extrema(Rm[ifeed, :]), extrema(Zm[ifeed, :])
+        pad = 0.25 * max(rc[2] - rc[1], zc[2] - zc[1])
+        plot!(p; xlims=(rc[1] - pad, rc[2] + pad), ylims=(zc[1] - pad, zc[2] + pad))
+    end
+    return _show_plot(p, par, name)
 end
 
 
@@ -1697,16 +1768,6 @@ function write_exp_profiles(dd::IMAS.DD, mars_namelist)
     end
 end
 
-    
-
-
-function run_PARTICLE_TRACING(dd::IMAS.DD, par)
-    # Placeholder function to run particle tracing simulations
-    @info "Running particle tracing with REORBIT."
-
-    println("Particle tracing simulation completed.")
-end
-
 
 """
   Writes a EXPEQ file for CHEASE given dd and mode number
@@ -1844,7 +1905,7 @@ function write_EXPEQ_file(dd::IMAS.DD, par; plt=nothing)
     # write to EXPEQ file (CHEASE.write_EXPEQ_file sorts the surfaces innermost-first itself)
     CHEASE.write_EXPEQ_file(chease_struct)   
     
-    return B0, R0
+    return B0, R0, NSTTP
 end
 
 
