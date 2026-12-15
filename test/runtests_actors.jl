@@ -179,11 +179,13 @@ end
         end
 
         @testset "chease_overrides guards" begin
-            # CFBAL is owned by par.beta_fac, NCSCAL/CURRT by par.current_scaling; setting any
-            # of them via chease_overrides must be rejected rather than silently competing.
+            # CFBAL is owned by par.beta_fac, NCSCAL/CURRT by par.current_scaling, RELAX by
+            # par.chease_relax; setting any of them via chease_overrides must be rejected rather
+            # than silently competing.
             @test_throws ErrorException FUSE.ActorMars(dd, act; chease_overrides=(CFBAL=1.1,), save_dir=run_dir)
             @test_throws ErrorException FUSE.ActorMars(dd, act; chease_overrides=(NCSCAL=2,), save_dir=run_dir)
             @test_throws ErrorException FUSE.ActorMars(dd, act; chease_overrides=(CURRT=0.5,), save_dir=run_dir)
+            @test_throws ErrorException FUSE.ActorMars(dd, act; chease_overrides=(RELAX=0.3,), save_dir=run_dir)
         end
 
         @info "Test 2: CHEASE with resistive wall & higher beta"
