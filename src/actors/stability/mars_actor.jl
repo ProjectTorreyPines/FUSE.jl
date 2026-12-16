@@ -104,17 +104,12 @@ Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor
         "Cannot be combined with chease_overrides.CFBAL."; default=1.0)
     chease_relax::Entry{Float64} = Entry{Float64}("-",
         "Under-relaxation of CHEASE's nonlinear Grad-Shafranov iteration (CHEASE namelist RELAX; " *
-        "0 = none). CHEASE's built-in 0.2 is too little for strong, narrow pedestals: the iteration " *
+        "0 = none). RELAX is a standard CHEASE input; the MARS-Q CHEASE presets 0.2 (mainstream " *
+        "CHEASE presets 0). 0.2 is too little for strong, narrow pedestals: the iteration " *
         "settles into a 2-cycle at residual ~1e-2 and CHEASE returns a different equilibrium than " *
         "the input profiles define (seen on a pedestal scan: q_edge 11.3 vs 12.6, Ip -12%), with no " *
         "error. 0.5 converged those cases to residual ~1e-9 and reproduced the g-file q and Ip; " *
-        "0.8 and 0.95 gave the same equilibrium. RELAX is not a field of CHEASE.jl's CHEASEnamelist, " *
-        "so it is appended to datain."; default=0.5)
-    chease_extra::Entry{String} = Entry{String}("-",
-        "Extra CHEASE namelist entries appended to datain, for parameters that CHEASE.jl's " *
-        "CHEASEnamelist lacks (e.g. the sigma-mesh edge packing \"NMESHC=1, NPOIDC=2, SOLPDC=0.7, " *
-        "CPLACE=0.95,0.99,1.0, CWIDTH=0.1,0.02,0.05\"). Comma-separated `NAME=value` items; array values " *
-        "are comma-separated too. Appended after RELAX, so a RELAX given here wins."; default="")
+        "0.8 and 0.95 gave the same equilibrium. Cannot be combined with chease_overrides.RELAX."; default=0.5)
     run_MHD::Entry{Bool} = Entry{Bool}("-", "Whether to run MARS-Q MHD code"; default=true)  
     eigenvalue_search::Switch{Symbol} = Switch{Symbol}([:single, :most_unstable], "-",
         "How the MARS eigenvalue is obtained. :single runs MARS once at the shift growth_rate_guess and " *
@@ -140,7 +135,8 @@ Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor
         "ψN = search_psin_edge"; default=0.8)
     m_max_margin::Entry{Int} = Entry{Int}("-",
         "When set, MARS's upper poloidal harmonic M2 = ⌈|n|·q_max⌉ + m_max_margin, with q_max of the " *
-        "equilibrium MARS runs on (after CHEASE), instead of the namelist M2")
+        "equilibrium MARS runs on (after CHEASE), instead of the namelist M2. Unlike a fixed M2 this follows " *
+        "q_max through a beta or pedestal scan. The M2 used is written to RUN.IN and kept in actor.mars_inputs")
     chease_nchi_per_m::Entry{Int} = Entry{Int}("-",
         "When set, CHEASE NCHI is raised to at least chease_nchi_per_m·(M2+2) (rounded up to a multiple " *
         "of 4), with M2 estimated from the q of dd before CHEASE (m_max_margin rule if set, else the " *
@@ -190,7 +186,7 @@ mutable struct ActorMars{D,P} <: SingleAbstractActor{D,P}
         # -------------------------
         # Apply user overrides
         # -------------------------
-        for k in (:NCSCAL, :CURRT, :CFBAL)
+        for k in (:NCSCAL, :CURRT, :CFBAL, :RELAX)
             if k ∈ keys(chease_overrides)
                 error("$k cannot be set via chease_overrides because there is an actor parameter " *
                       "corresponding to it.")
@@ -502,22 +498,9 @@ function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
         setfield!(chease_namelist, :NVEXP, NVEXP)
     end
 
-    # Write CHEASE namelist file
+    # Write CHEASE namelist file (RELAX is owned by par.chease_relax)
+    chease_namelist.RELAX = par.chease_relax
     CHEASE.write_CHEASEnamelist(chease_namelist, "datain")
-    # RELAX is not a CHEASEnamelist field: add it as the last entry of the namelist group
-    # (when an entry repeats, the last one wins in a Fortran namelist read).
-    datain = readlines("datain")
-    iend = findlast(l -> strip(l) == "&END", datain)
-    iend === nothing && error("datain written by CHEASE.jl has no &END line")
-    extra = ["  RELAX = $(par.chease_relax),"]
-    # par.chease_extra: "A=1, B=0.1,0.2, C=3" → one "  NAME = values," line per entry
-    for m in eachmatch(r"([A-Za-z][A-Za-z0-9_]*)\s*=\s*((?:[^=,]+)(?:,(?![^,=]*=)[^=,]+)*)", par.chease_extra)
-        push!(extra, "  $(uppercase(m[1])) = $(strip(m[2])),")
-    end
-    for (k, l) in enumerate(extra)
-        insert!(datain, iend + k - 1, l)
-    end
-    write("datain", join(datain, "\n") * "\n")
 
     # Clean up any stale CHEASE output files
     for f in readdir(pwd())
@@ -727,8 +710,8 @@ function run_MARS(dd::IMAS.DD, par, mars_namelist)
 
     # NITMAX iterations means MARS's own convergence test never passed (iter = -1: no eigenvalue)
     converged = 0 <= iter < mars_namelist.BASIC.NITMAX
-    λ, d = MARS.read_MARS_iteration_history("log_mars")
-    return MARS.MarsOutputs(n_tor, iter, growth, freq, ideal, mode, converged, λ, d, MARS.read_MARS_inversion_error("log_mars"))
+    λ = MARS.read_MARS_iteration_history("log_mars")
+    return MARS.MarsOutputs(n_tor, iter, growth, freq, ideal, mode, converged, λ, MARS.read_MARS_inversion_error("log_mars"))
 end
 
 
@@ -1437,8 +1420,7 @@ eigenvalue (the plateau value for a plateau; NaN, and no mode structure, when no
 and a named tuple with `status` (`converged`, `plateau`, `polished`, `core_dominated` (the mode
 peaks inside ψN = `search_psin_core`; reported, not discarded), `stable` or `nan`), `gamma`,
 `omega`, `sigma` (shift of the accepted run), `iters`, `gamma_certified_below` (no other
-eigenvalue in `(γ, 2σ-γ)`), `gamma_upper` (`stable`: no unstable eigenvalue above it, from the
-closest approach of the iteration), `edge_fraction`, `psin_peak`, `core` and `n_mars_runs`.
+eigenvalue in `(γ, 2σ-γ)`), `edge_fraction`, `psin_peak`, `core` and `n_mars_runs`.
 The `*.OUT` files left in the run directory are those of the last MARS run.
 """
 function search_most_unstable!(dd::IMAS.DD, par, mars_namelist)
@@ -1457,33 +1439,29 @@ function search_most_unstable!(dd::IMAS.DD, par, mars_namelist)
     # one shift: accept a converged or plateaued eigenvalue, polishing a plateau that drifted off
     function solve_at(σ)
         out = solve(σ)
-        λ, d = out.eigenvalue_history, out.shift_distance_history
-        dmin = isempty(d) ? NaN : minimum(filter(isfinite, d[max(1, end ÷ 2):end]); init=Inf)
+        λ = out.eigenvalue_history
         pl = MARS.find_eigenvalue_plateau(λ)
         if out.converged
-            return (; status="converged", γ=out.growthrate, ω=out.frequency, out, σ, dmin)
+            return (; status="converged", γ=out.growthrate, ω=out.frequency, out, σ)
         elseif pl !== nothing && pl.hi >= length(λ) - 1
-            return (; status="plateau", γ=pl.value, ω=imag(λ[end]), out, σ, dmin)
+            return (; status="plateau", γ=pl.value, ω=imag(λ[end]), out, σ)
         elseif pl !== nothing
             out2 = solve(pl.value)
             return (; status=(out2.converged ? "polished" : "plateau_unpolished"),
-                γ=(out2.converged ? out2.growthrate : pl.value), ω=out2.frequency, out=out2, σ, dmin)
+                γ=(out2.converged ? out2.growthrate : pl.value), ω=out2.frequency, out=out2, σ)
         else
-            return (; status="no_plateau", γ=NaN, ω=NaN, out, σ, dmin)
+            return (; status="no_plateau", γ=NaN, ω=NaN, out, σ)
         end
     end
     accepted(s) = s.status in ("converged", "plateau", "polished")
     metrics(s) = s.out.mode === nothing ? (NaN, NaN) : MARS.mode_edge_metrics(s.out.mode; psin_edge=par.search_psin_edge)
 
     s = solve_at(σ_start)
-    γup = NaN
     if accepted(s) && isfinite(s.γ) && !(metrics(s)[2] < par.search_psin_core) && s.γ > 0.8 * s.σ
         s2 = solve_at(par.search_shift_factor * s.γ)
         accepted(s2) && (s = s2)
     elseif !accepted(s)
-        s2 = solve_at(par.search_shift_weak)
-        γup = min(σ_start - s.dmin, accepted(s2) ? Inf : par.search_shift_weak - s2.dmin)
-        s = s2
+        s = solve_at(par.search_shift_weak)
     end
 
     out = s.out
@@ -1494,7 +1472,6 @@ function search_most_unstable!(dd::IMAS.DD, par, mars_namelist)
         ψpk < par.search_psin_core && (status = "core_dominated")
     else
         status = accepted(s) ? "nan" : "stable"
-        isnan(γup) && status == "stable" && (γup = s.σ - s.dmin)
         γ = ω = NaN
         out.mode = nothing
     end
@@ -1502,7 +1479,7 @@ function search_most_unstable!(dd::IMAS.DD, par, mars_namelist)
     par.growth_rate_guess = [s.σ, 0.0]
     @info "MARS most unstable n=$(round(Int, abs(b.RNTOR))) mode: $status, γτ_A = $γ ($runs MARS runs)"
     return out, (status=status, gamma=γ, omega=ω, sigma=s.σ, iters=out.iterations, gamma_certified_below=γcert,
-        gamma_upper=γup, edge_fraction=fedge, psin_peak=ψpk, core=(status == "core_dominated"), n_mars_runs=runs)
+        edge_fraction=fedge, psin_peak=ψpk, core=(status == "core_dominated"), n_mars_runs=runs)
 end
 
 "Serializes the cd'd part of concurrent ActorMars calls (see `_step(::ActorMars)`)."

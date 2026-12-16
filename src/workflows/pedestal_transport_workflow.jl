@@ -241,13 +241,13 @@ end
 # ---------------------------------------------------------------- scan checkpoint file
 
 const _SCAN_RESULT_COLUMNS = ["w_ped", "Te_ped", "n", "status", "gamma", "omega", "sigma", "iters",
-    "gamma_certified_below", "gamma_upper", "edge_fraction", "psin_peak", "core", "n_mars_runs",
+    "gamma_certified_below", "edge_fraction", "psin_peak", "core", "n_mars_runs",
     "nchi", "m2", "inv_err", "q0", "q95", "qedge", "minutes", "Qe"]
 
 const _SCAN_RESULTS_LOCK = ReentrantLock()
 
 _mars_failed_result(n; status="error") = (n=Int(n), status=status, gamma=NaN, omega=NaN, sigma=NaN, iters=0,
-    gamma_certified_below=NaN, gamma_upper=NaN, edge_fraction=NaN, psin_peak=NaN, core=false, n_mars_runs=0,
+    gamma_certified_below=NaN, edge_fraction=NaN, psin_peak=NaN, core=false, n_mars_runs=0,
     nchi=0, m2=0, inv_err=NaN, q0=NaN, q95=NaN, qedge=NaN)
 
 function _append_scan_results(file::AbstractString, w_ped, Te_ped, Qe, stability, minutes)
@@ -259,7 +259,7 @@ function _append_scan_results(file::AbstractString, w_ped, Te_ped, Qe, stability
             new && println(io, join(_SCAN_RESULT_COLUMNS, ","))
             for s in rows
                 vals = Any[w_ped, Te_ped, s.n, s.status, s.gamma, s.omega, s.sigma, s.iters, s.gamma_certified_below,
-                    s.gamma_upper, s.edge_fraction, s.psin_peak, s.core, s.n_mars_runs, s.nchi, s.m2, s.inv_err,
+                    s.edge_fraction, s.psin_peak, s.core, s.n_mars_runs, s.nchi, s.m2, s.inv_err,
                     s.q0, s.q95, s.qedge, round(minutes; digits=1), join(Qe, ";")]
                 println(io, join(vals, ","))
             end
