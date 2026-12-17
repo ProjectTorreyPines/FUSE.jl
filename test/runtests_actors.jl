@@ -522,3 +522,22 @@ end
     @test ratio[(:EPED, :MTM)] > ratio[(:EPED, :MHD)]
     @test ratio[(:WPED, :MTM)] > ratio[(:WPED, :MHD)]
 end
+
+@testset "ActorEPED pedestal width" begin
+    # the EPED width is the full width of the pedestal as a fraction of psi_norm:
+    # the pedestal of the profiles must be as wide as `wped`, not twice as wide
+    ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
+    dd = IMAS.dd()
+    FUSE.init(dd, ini, act)
+    rho_nml, rho_ped = act.ActorFluxMatcher.rho_transport[end-1:end]
+    for nn_model in (:fixed_nesep_ratio, :variable_nesep_ratio)
+        dd1 = deepcopy(dd)
+        actor = FUSE.ActorEPED(dd1, act.ActorEPED; nn_model, ip_from=:core_profiles, βn_from=:core_profiles, ne_from=:core_profiles, zeff_from=:core_profiles, rho_nml, rho_ped)
+        FUSE.step(actor)
+        FUSE.finalize(actor)
+        cp1d = dd1.core_profiles.profiles_1d[]
+        width = IMAS.pedestal_finder(collect(cp1d.electrons.temperature), collect(cp1d.grid.psi_norm)).width
+        # NOTE: the tanh is symmetric in rho_tor_norm, which biases the fit in psi_norm slightly low
+        @test 0.75 * actor.wped < width < 1.25 * actor.wped
+    end
+end

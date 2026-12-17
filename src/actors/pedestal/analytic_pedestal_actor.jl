@@ -58,7 +58,7 @@ Available models:
 
 Key outputs:
 - Pedestal pressure (pped) in EPED units (MPa)
-- Pedestal width (wped) as half-width fraction of ψ_norm
+- Pedestal width (wped) as full-width fraction of ψ_norm
 - Scaling coefficients can be customized via height_coefficient and width_coefficient parameters
 """
 function ActorAnalyticPedestal(dd::IMAS.DD, act::ParametersAllActors; kw...)
@@ -124,8 +124,7 @@ function _step(actor::ActorAnalyticPedestal{D,P}) where {D<:Real,P<:Real}
             par.width_coefficient = 0.11
         end
         betap_ped = (par.height_coefficient^(8 / 5) * par.width_coefficient^(6 / 5)) / ip_norm^(8 / 15)
-        actor.wped = (par.height_coefficient^(4 / 5) * par.width_coefficient^(8 / 5)) / ip_norm^(4 / 15) # full width
-        actor.wped = actor.wped / 2 # eped width definition (1/2 width)
+        actor.wped = (par.height_coefficient^(4 / 5) * par.width_coefficient^(8 / 5)) / ip_norm^(4 / 15) # full width (same as EPED width definition)
         actor.pped = 1e-6 * betap_ped * Bp^2 / 2 / IMAS.mks.μ_0
 
     elseif par.model == :TE_NSTX
@@ -137,8 +136,7 @@ function _step(actor::ActorAnalyticPedestal{D,P}) where {D<:Real,P<:Real}
             par.width_coefficient = 0.4
         end
         betap_ped = (par.height_coefficient^4 * par.width_coefficient^3) / ip_norm^(4 / 3)
-        actor.wped = par.height_coefficient^4.0 * par.width_coefficient^4.0 / ip_norm^(4 / 3) # full width
-        actor.wped = actor.wped / 2 # eped width definition (1/2 width)
+        actor.wped = par.height_coefficient^4.0 * par.width_coefficient^4.0 / ip_norm^(4 / 3) # full width (same as EPED width definition)
         actor.pped = 1e-6 * betap_ped * Bp^2 / 2 / IMAS.mks.μ_0
 
     elseif par.model == :hiped_MASTU
