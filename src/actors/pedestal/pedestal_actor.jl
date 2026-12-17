@@ -7,7 +7,19 @@
     rho_ped::Entry{T} = Entry{T}("-", "Defines rho at which the pedestal region starts") # rho_nml < rho_ped
     T_ratio_pedestal::Entry{T} =
         Entry{T}("-", "Ratio of ion to electron temperatures (or rho at which to sample for that ratio, if negative; or rho_nml-(rho_ped-rho_nml) if 0.0)"; default=1.0)
-    Te_sep::Entry{T} = Entry{T}("-", "Separatrix electron temperature"; default=80.0, check=x -> @assert x > 0 "Te_sep must be > 0")
+    Te_sep::Entry{T} = Entry{T}("eV", "Separatrix electron temperature"; default=80.0, check=x -> @assert x > 0 "Te_sep must be > 0")
+    Ti_sep::Entry{T} = Entry{T}("eV", "Separatrix ion temperature (if not set, Ti_sep = Te_sep * Ti/Te from `T_ratio_pedestal`)"; check=x -> @assert x > 0 "Ti_sep must be > 0")
+    Ti_ped_model::Switch{Symbol} = Switch{Symbol}(
+        [:ratio, :increment, :fingerprint],
+        "-",
+        "Split of the pedestal pressure between Te_ped and Ti_ped: `:ratio` Ti_ped = r Te_ped; `:increment` Ti_ped-Ti_sep = r (Te_ped-Te_sep) (r from `T_ratio_pedestal`); " *
+        "`:fingerprint` pedestal power balance with χi = χi_neo + f χe (χi_neo from Chang-Hinton, f from `fingerprint_mode`)";
+        default=:ratio)
+    fingerprint_mode::Switch{Symbol} = Switch{Symbol}(
+        [:MHD, :MTM, :ETG, :ITG_TEM],
+        "-",
+        "Dominant pedestal transport mode for `Ti_ped_model=:fingerprint`, setting the turbulent χi/χe (MHD-like=1, MTM=ETG=0.1, ITG/TEM=2)";
+        default=:MHD)
     ip_from::Switch{Symbol} = switch_get_from(:ip)
     βn_from::Switch{Symbol} = switch_get_from(:βn)
     ne_from::Switch{Symbol} = switch_get_from(:ne_ped)
@@ -106,6 +118,19 @@ Mode transition physics:
 - Smooth temporal evolution using tanh functions with configurable time scales
 - Separate evolution times for temperature and density transitions
 - Configurable density and Zeff ratios between L-mode and H-mode
+
+Split of the pedestal pressure between electrons and ions (`Ti_ped_model`, for `:EPED`, `:WPED`, `:analytic`, `:dynamic`):
+- `:ratio` (default): Ti_ped = r Te_ped, with r from `T_ratio_pedestal`
+- `:increment`: Ti_ped - Ti_sep = r (Te_ped - Te_sep), so a separatrix Ti ≠ Te (e.g. from ActorSOLWidth) carries to the pedestal top
+- `:fingerprint`: pedestal power balance ΔT = Q Δr / (e n χ S) for each channel, with the power crossing the pedestal
+  top from `dd.core_sources` and χi = χi_neo + f χe, where χi_neo is Chang-Hinton and f is the turbulent χi/χe of the
+  dominant pedestal mode (`fingerprint_mode`, see `FUSE.PEDESTAL_FINGERPRINTS`)
+
+For EPED-like models (`:EPED`, `:analytic`) χe is the value that makes the temperature increments match the predicted
+pedestal pressure, and Ti_ped is solved for by bisection so that it is consistent with the collisional exchange source
+and χi_neo recomputed on the resulting profiles (the trial Ti_ped of each evaluation is in `ti_split.Ti_ped_history`).
+For WPED χe follows from the optimized Te_ped, with the power crossing the pedestal and χi_neo of the profiles before
+the pedestal update. The result (Te_ped, Ti_ped, χe, χi, inferred De/χe vs fingerprint, ...) is stored in `actor.ped_actor.ti_split`.
 """
 function ActorPedestal(dd::IMAS.DD, act::ParametersAllActors; kw...)
     actor = ActorPedestal(dd, act.ActorPedestal, act; kw...)
@@ -133,9 +158,11 @@ function ActorPedestal(dd::IMAS.DD{D}, par::FUSEparameters__ActorPedestal{P}, ac
     end
 
     eped_actor =
-        ActorEPED(dd, act.ActorEPED; par.rho_nml, par.rho_ped, par.T_ratio_pedestal, par.Te_sep, par.ip_from, par.βn_from, ne_from=:core_profiles, zeff_from=:core_profiles)
+        ActorEPED(dd, act.ActorEPED; par.rho_nml, par.rho_ped, par.T_ratio_pedestal, par.Te_sep, par.ip_from, par.βn_from, ne_from=:core_profiles, zeff_from=:core_profiles,
+            par.Ti_ped_model, par.fingerprint_mode)
     wped_actor =
-        ActorWPED(dd, act.ActorWPED; par.rho_nml, par.rho_ped, par.T_ratio_pedestal, par.Te_sep, par.ip_from, par.βn_from, ne_from=:core_profiles, zeff_from=:core_profiles)
+        ActorWPED(dd, act.ActorWPED; par.rho_nml, par.rho_ped, par.T_ratio_pedestal, par.Te_sep, par.ip_from, par.βn_from, ne_from=:core_profiles, zeff_from=:core_profiles,
+            par.Ti_ped_model, par.fingerprint_mode)
     analytic_actor =
         ActorAnalyticPedestal(
             dd,
@@ -147,7 +174,9 @@ function ActorPedestal(dd::IMAS.DD{D}, par::FUSEparameters__ActorPedestal{P}, ac
             par.ip_from,
             par.βn_from,
             ne_from=:core_profiles,
-            zeff_from=:core_profiles
+            zeff_from=:core_profiles,
+            par.Ti_ped_model,
+            par.fingerprint_mode
         )
     noop = ActorNoOperation(dd, act.ActorNoOperation)
     actor = ActorPedestal(dd, par, act, noop, wped_actor, eped_actor, analytic_actor, noop, noop, Symbol[], -Inf, -Inf, -Inf, IMAS.core_profiles__profiles_1d{D}(), nothing, nothing)
@@ -174,6 +203,9 @@ function _step(actor::ActorPedestal{D,P}) where {D<:Real,P<:Real}
     dd = actor.dd
     par = actor.par
     cp1d = dd.core_profiles.profiles_1d[]
+
+    # separatrix boundary condition may have been changed since construction
+    sync_separatrix!(actor)
 
     # Run the pedestal predictor (par.nn_model: fuse29 or fuse_efit) once per time
     # step. One call provides ne, Te, Ti and T_rot at rho_tor = 0.85 plus the
@@ -1092,7 +1124,7 @@ function pedestal_nn_apply!(actor::ActorPedestal)
 
     Ti_ped_keV = nn.ti_ped
     if isfinite(Ti_ped_keV) && Ti_ped_keV > 0
-        Ti_sep = Float64(par.Te_sep) * Ti_over_Te
+        Ti_sep = separatrix_ti(par, Ti_over_Te)
         for ion in cp1d.ion
             if !ismissing(ion, :temperature)
                 ion.temperature = _apply_edge(ion.temperature, Ti_ped_keV * 1e3, Ti_sep)
@@ -1194,6 +1226,35 @@ function run_selected_pedestal_model(actor::ActorPedestal; density_factor::Float
     pedestal_nn_apply!(actor)
 
     return actor
+end
+
+"""
+    sync_separatrix!(actor::ActorPedestal)
+
+Pushes `Te_sep`, `Ti_sep`, `Ti_ped_model` and `fingerprint_mode` of ActorPedestal down to its sub-pedestal actors,
+so that changes to `actor.par` made after construction (e.g. `Te_sep` / `Ti_sep` set by a
+SOL model coupled in ActorStationaryPlasma) are honored at the next step
+"""
+function sync_separatrix!(actor::ActorPedestal)
+    par = actor.par
+    Ti_sep = getproperty(par, :Ti_sep, missing)
+    for sub_actor in (actor.eped_actor, actor.wped_actor, actor.analytic_actor)
+        sub_actor.par.Te_sep = par.Te_sep
+        sub_actor.par.Ti_sep = Ti_sep
+        sub_actor.par.Ti_ped_model = par.Ti_ped_model
+        sub_actor.par.fingerprint_mode = par.fingerprint_mode
+    end
+    return actor
+end
+
+"""
+    separatrix_ti(par, Ti_over_Te::Real)
+
+Separatrix ion temperature: `par.Ti_sep` if set, otherwise `par.Te_sep * Ti_over_Te`
+"""
+function separatrix_ti(par, Ti_over_Te::Real)
+    Ti_sep = getproperty(par, :Ti_sep, missing)
+    return ismissing(Ti_sep) ? par.Te_sep * Ti_over_Te : Ti_sep
 end
 
 function ti_te_ratio(cp1d, T_ratio_pedestal, rho_nml, rho_ped)

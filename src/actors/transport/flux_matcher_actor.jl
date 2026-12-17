@@ -53,9 +53,9 @@ import NonlinearSolve, FixedPointAcceleration
     xtol::Entry{T} = Entry{T}("-", "Tolerance on the solution vector"; default=1E-3, check=x -> @assert x > 0.0 "must be: xtol > 0.0")
     algorithm::Switch{Symbol} =
         Switch{Symbol}(
-            [:default, :basic_polyalg, :polyalg, :broyden, :anderson, :simple_trust, :simple_dfsane, :trust, :simple, :old_anderson, :newton, :custom, :none],
+            [:default, :basic_polyalg, :polyalg, :broyden, :anderson, :simple_trust, :simple_dfsane, :trust, :simple, :old_anderson, :newton, :custom, :none, :external],
             "-",
-            "Optimizing algorithm used for the flux matching";
+            "Optimizing algorithm used for the flux matching (`:external` delegates to `ActorFluxMatcherGACODE`, e.g. PORTALS, via input.gacode)";
             default=:default
         )
     custom_algorithm::Entry{NonlinearSolve.AbstractNonlinearSolveAlgorithm} =
@@ -144,6 +144,7 @@ mutable struct ActorFluxMatcher{D,P} <: CompoundAbstractActor{D,P}
     actor_ct::ActorFluxCalculator{D,P}
     actor_replay::ActorReplay{D,P}
     actor_ped::ActorPedestal{D,P}
+    actor_gacode::ActorFluxMatcherGACODE{D,P}
     norms::Vector{D}
     error::D
     err_history::Vector{Vector{D}}
@@ -174,7 +175,8 @@ Evolution options per channel:
 
 Available nonlinear solver `algorithm` options:
 `:default`, `:basic_polyalg`, `:polyalg`, `:broyden`, `:anderson`, `:simple_trust`,
-`:simple_dfsane`, `:trust`, `:simple`, `:old_anderson`, `:newton` (Levenberg–Marquardt with the exact Jacobian of the full residual), `:custom`, `:none`.
+`:simple_dfsane`, `:trust`, `:simple`, `:old_anderson`, `:newton` (Levenberg–Marquardt with the exact Jacobian of the full residual), `:custom`, `:none`,
+`:external` (delegates the flux match to `ActorFluxMatcherGACODE`, e.g. PORTALS, via input.gacode).
 `:default` is `:simple_dfsane` for every transport model.
 On solver exception, the actor automatically falls back to `:simple_dfsane`.
 
@@ -209,7 +211,8 @@ function ActorFluxMatcher(dd::IMAS.DD{D}, par::FUSEparameters__ActorFluxMatcher{
         zeff_from=:pulse_schedule,
         rho_nml=par.rho_transport[end-1],
         rho_ped=par.rho_transport[end])
-    actor = ActorFluxMatcher(dd, par, act, actor_ct, actor_replay, actor_ped, D[], D(Inf), Vector{Vector{D}}(), Dict{Symbol,Int}(), Dict{Symbol,Float64}(), Float64[], false)
+    actor_gacode = ActorFluxMatcherGACODE(dd, act.ActorFluxMatcherGACODE)
+    actor = ActorFluxMatcher(dd, par, act, actor_ct, actor_replay, actor_ped, actor_gacode, D[], D(Inf), Vector{Vector{D}}(), Dict{Symbol,Int}(), Dict{Symbol,Float64}(), Float64[], false)
     actor.actor_replay = ActorReplay(dd, act.ActorReplay, actor)
     return actor
 end
@@ -223,6 +226,12 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
     dd = actor.dd
     par = actor.par
     cp1d = dd.core_profiles.profiles_1d[]
+
+    # `:external` delegates the whole flux match to an external code (e.g. PORTALS) via
+    # `ActorFluxMatcherGACODE`, mapping the shared ActorFluxMatcher parameters across.
+    if par.algorithm == :external
+        return _step_external(actor)
+    end
 
     # Apply replay profiles if any evolve options are set to :replay
     evolve_densities = evolve_densities_dictionary(cp1d, par)
@@ -758,6 +767,57 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
             IMAS.unfreeze!(ion, :rotation_frequency_tor)
         end
     end
+
+    return actor
+end
+
+"""
+    _step_external(actor::ActorFluxMatcher)
+
+Delegate the flux match to an external code (e.g. PORTALS) through `ActorFluxMatcherGACODE`.
+
+The shared `ActorFluxMatcher` parameters are mapped onto the external actor:
+  - `rho_transport`                       → `rho_transport`
+  - `evolve_Te/Ti/densities == :flux_match` → `predicted_channels` (`:te`/`:ti`/`:ne`)
+  - `evolve_rotation`                     → `evolve_rotation` (`:flux_match` or `:fixed`; `:replay` falls back to `:fixed`)
+  - `max_iterations` (when > 0)           → `max_iterations`
+  - `act.ActorTGLF.sat_rule`              → saturation rule for the external TGLF runs
+
+Code-plumbing parameters (`executable`, `save_dir`, file names) come from `act.ActorFluxMatcherGACODE`.
+"""
+function _step_external(actor::ActorFluxMatcher)
+    dd = actor.dd
+    par = actor.par
+    cp1d = dd.core_profiles.profiles_1d[]
+
+    # Which channels the external code should flux-match
+    predicted_channels = Symbol[]
+    par.evolve_Te == :flux_match && push!(predicted_channels, :te)
+    par.evolve_Ti == :flux_match && push!(predicted_channels, :ti)
+    evolve_densities = evolve_densities_dictionary(cp1d, par)
+    if !isempty(evolve_densities) && any(evolve == :flux_match for (_, evolve) in evolve_densities)
+        push!(predicted_channels, :ne)
+    end
+
+    # Map ActorTGLF's saturation rule onto the base set the external code understands
+    # (`:sat0quench`→`:sat0`, `:sat1geo`→`:sat1`).
+    tglf_sat = actor.act.ActorTGLF.sat_rule
+    sat_rule = tglf_sat === :sat0quench ? :sat0 : tglf_sat === :sat1geo ? :sat1 : tglf_sat
+
+    # Only override max_iterations when the user set a positive value; otherwise keep the
+    # external actor's own default (ActorFluxMatcher defaults max_iterations to 0).
+    overrides = Dict{Symbol,Any}(
+        :rho_transport => par.rho_transport,
+        :predicted_channels => predicted_channels,
+        :sat_rule => sat_rule,
+        :evolve_rotation => (par.evolve_rotation == :flux_match ? :flux_match : :fixed)
+    )
+    if par.max_iterations > 0
+        overrides[:max_iterations] = par.max_iterations
+    end
+
+    actor.actor_gacode = ActorFluxMatcherGACODE(dd, actor.act.ActorFluxMatcherGACODE; overrides...)
+    finalize(step(actor.actor_gacode))
 
     return actor
 end
@@ -2392,24 +2452,6 @@ function ad_flux_match_errors!(
             neoc_flux_solutions = map(ir -> NeoclassicalTransport.hirshmansigmar(ir, eqt_ad, cp1d_ad, plasma_profiles, eq_geom; rho_s, rmin), cp_gridpoints)
         elseif neoc_par.model == :changhinton
             neoc_flux_solutions = [NeoclassicalTransport.changhinton(eqt_ad, cp1d_ad, rho, 1) for rho in par.rho_transport]
-        elseif neoc_par.model == :yancc
-            # Reuse the flux surfaces (no profile dependence) and the caches of the primal actor: a cache holds
-            # the primal solution at its surface and the derivative solves of earlier chunks at the same profiles
-            geometry = actor_neoc.yancc_geometry
-            if ismissing(geometry) || geometry.gridpoints != cp_gridpoints
-                error("jacobian_method=:forward_ad with neoclassical model :yancc needs a primal evaluation first")
-            end
-            rho_s = GACODE.rho_s(cp1d_ad, eqt_ad)
-            rmin = GACODE.r_min_core_profiles(eqt_ad.profiles_1d, cp1d_ad.grid.rho_tor_norm)
-            neoc_flux_solutions = Vector{GACODE.FluxSolution{T}}(undef, length(cp_gridpoints))
-            Threads.@threads for k in eachindex(cp_gridpoints)
-                neoc_flux_solutions[k] = NeoclassicalTransport.yancc(cp_gridpoints[k], eqt_ad, cp1d_ad, geometry.fields[k];
-                    geometry.a, nx=neoc_par.yancc_nx, nalpha=neoc_par.yancc_nalpha, rtol=neoc_par.yancc_rtol,
-                    cache=actor_neoc.yancc_caches[k], rho_s, rmin)
-            end
-        elseif neoc_par.model == :yanccnn
-            neoc_flux_solutions = yanccnn_flux_solutions([NeoclassicalTransport.InputNEO(eqt_ad, cp1d_ad, i) for i in cp_gridpoints], cp1d_ad, cp_gridpoints;
-                model=neoc_par.yanccnn_model, neoc_par.warn_nn_train_bounds)
         else
             error("jacobian_method=:forward_ad does not support neoclassical model :$(neoc_par.model)")
         end
@@ -2422,8 +2464,6 @@ function ad_flux_match_errors!(
         neoc_m1d.grid_flux.rho_tor_norm = T.(par.rho_transport)
         if neoc_par.model == :changhinton
             GACODE.flux_gacode_to_imas((:ion_energy_flux,), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
-        elseif neoc_par.model == :yanccnn
-            GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux, :momentum_flux), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad; momentum_convention=:neo)
         else
             GACODE.flux_gacode_to_imas((:electron_energy_flux, :ion_energy_flux, :electron_particle_flux, :ion_particle_flux), neoc_flux_solutions, neoc_m1d, eqt_ad, cp1d_ad)
         end
