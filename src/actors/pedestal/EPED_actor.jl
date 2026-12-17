@@ -202,8 +202,9 @@ function __finalize(actor::Union{ActorEPED,ActorAnalyticPedestal})
             end
         end
         # blend core_profiles core
-        cp1d.electrons.temperature = IMAS.blend_core_edge_Hmode(cp1d.electrons.temperature, rho, t_e, w_ped, par.rho_nml, par.rho_ped)
-        ti_avg_new = IMAS.blend_core_edge_Hmode(cp1d.t_i_average, rho, t_i_average, w_ped, par.rho_nml, par.rho_ped)
+        # NOTE: the EPED pedestal height is the value at the top of the pedestal (psi_norm = 1 - wped), that is at `position`
+        cp1d.electrons.temperature = IMAS.blend_core_edge_Hmode(cp1d.electrons.temperature, rho, t_e, w_ped, par.rho_nml, par.rho_ped; rho_height=position)
+        ti_avg_new = IMAS.blend_core_edge_Hmode(cp1d.t_i_average, rho, t_i_average, w_ped, par.rho_nml, par.rho_ped; rho_height=position)
         for ion in cp1d.ion
             if !ismissing(ion, :temperature)
                 ion.temperature = ti_avg_new
