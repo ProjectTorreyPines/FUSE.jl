@@ -2,7 +2,10 @@
 #  KN1D_lite gas  #
 #= ============= =#
 @actor_parameters_struct ActorKN1DLiteFueling{T} begin
-    incident_n0::Entry{Float64} = Entry{Float64}("m^-3", "Density of the incident (inward-going) neutral population at the separatrix; sets the size of the source"; default=1e15)
+    normalization::Switch{Symbol} = Switch{Symbol}([:incident_n0, :particle_balance], "-", "How the size of the source is set: `incident_n0` as given, or rescaled so the total ionization equals ∫nᵢdV/τp (as in ActorNeutralFueling)"; default=:incident_n0)
+    incident_n0::Entry{Float64} = Entry{Float64}("m^-3", "Density of the incident (inward-going) neutral population at the separatrix; sets the size of the source (initial guess with normalization=:particle_balance)"; default=1e15)
+    τp_over_τe::Entry{Float64} = Entry{Float64}("-", "Particle confinement time as fraction of energy confinement time (normalization=:particle_balance)"; default=0.5)
+    balance_rtol::Entry{Float64} = Entry{Float64}("-", "Relative tolerance on the particle-balance total (normalization=:particle_balance)"; default=1e-3)
     neutral_energy_eV::Entry{Float64} = Entry{Float64}("eV", "Energy of the incident neutrals at the separatrix (3 eV ≈ Franck-Condon)"; default=3.0)
     mu::Entry{Int} = Entry{Int}("-", "Neutral isotope mass number: 1=H, 2=D"; default=2)
     mesh_size::Entry{Int} = Entry{Int}("-", "KN1D atomic velocity mesh size (kinetic_h mesh_size); 20 is converged to a few percent, 10 is not"; default=20)
@@ -35,9 +38,23 @@ separatrix: a half-Maxwellian of inward-going atoms with density
 kinetically into the core (ionization, charge exchange and elastic
 collisions; no molecules) on the core-profile plasma. This is the same
 separatrix boundary condition used when KN1D_lite is coupled to the
-Saarelma-Connor pedestal model. `incident_n0` sets the size of the source and
-is left for the user to tune (e.g. to a measured separatrix neutral
-density).
+Saarelma-Connor pedestal model. With `normalization = :incident_n0` the size of the source is set by
+`incident_n0`, left for the user to tune (e.g. to a measured separatrix
+neutral density). With `normalization = :particle_balance` the size is set as
+in `ActorNeutralFueling` (NEUCG): the total ionization equals
+`∫nᵢ dV / τp` with `τp = min(10 s, τp_over_τe * τe)`, where `nᵢ` is
+`cp1d.ion[1].density`. `incident_n0` is then only the first guess: it is
+rescaled and KN1D_lite re-solved until the total matches to `balance_rtol`
+(the source is nearly, but not exactly, linear in `incident_n0` because of
+atom-atom elastic collisions), and the small remaining mismatch is removed by
+a final linear rescaling.
+
+!!! warning
+
+    Intended for DIII-D-sized devices. On reactor-scale hot cores (e.g. ITER,
+    Ti ≳ 10 keV over most of the radius) KN1D's H-P elastic momentum-transfer
+    frequency becomes very large where the neutral-ion drift is near zero, the
+    spatial mesh cannot resolve it, and the actor stops with an error.
 
 The radial coordinate is `x = rho_tor_norm * rho_tor[end]`, measured inward
 from the separatrix. The atom density and ionization source are mapped back
@@ -77,6 +94,41 @@ function kn1d_config_with_mesh_size(config_path::AbstractString, mesh_size::Inte
     return path
 end
 
+# Run KN1D_lite on the (reversed) core-profile grid and map nH and Sion back onto rho_tor_norm
+function kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, vxi_kn1d, n0::Real, par, config::AbstractString)
+    res = try
+        KN1DJl.kn1d_lite(
+            x_kn1d,
+            par.mu,
+            Ti_kn1d,
+            Te_kn1d,
+            ne_kn1d,
+            vxi_kn1d,
+            n0;
+            energies_eV=[par.neutral_energy_eV],
+            truncate=par.truncate,
+            max_gen=par.max_gen,
+            full_domain=par.full_domain,
+            config_path=config,
+            debrief=par.debrief
+        )
+    catch e
+        if e isa ErrorException && occursin("x mesh spacing is too large", e.msg)
+            error("ActorKN1DLiteFueling: KN1D_lite could not resolve the spatial mesh (max Ti = $(round(maximum(Ti_kn1d) / 1e3; digits=1)) keV, " *
+                  "minor radius ≈ $(round(maximum(x_kn1d); digits=2)) m). This actor is intended for DIII-D-sized devices: on hot reactor-scale " *
+                  "cores KN1D's H-P elastic collision frequency is not resolvable. Use ActorNeutralFueling (neutral_model = :NEUCG) instead. ($(e.msg))")
+        end
+        rethrow()
+    end
+    # Keep the source on the KN1D mesh: extrapolating deep-core tails can give
+    # negative or oscillating values after remapping.
+    nH = reverse(max.(0.0, KN1DJl.interp_1d(res.xH, res.nH, x_kn1d; fill_value=0.0)))
+    Sion = reverse(max.(0.0, KN1DJl.interp_1d(res.xH, res.Sion, x_kn1d; fill_value=0.0)))
+    length(nH) == length(x_kn1d) || throw(DimensionMismatch("KN1D nH output length must match core profile grid"))
+    length(Sion) == length(x_kn1d) || throw(DimensionMismatch("KN1D Sion output length must match core profile grid"))
+    return nH, Sion
+end
+
 function _step(actor::ActorKN1DLiteFueling)
     dd = actor.dd
     par = actor.par
@@ -104,42 +156,38 @@ function _step(actor::ActorKN1DLiteFueling)
     ne_kn1d = reverse(Float64.(ne))
     vxi_kn1d = -reverse(vxi)
 
+    volume = Float64.(cp1d.grid.volume)
     config = kn1d_config_with_mesh_size(par.config_path, par.mesh_size)
-    res = try
-        KN1DJl.kn1d_lite(
-            x_kn1d,
-            par.mu,
-            Ti_kn1d,
-            Te_kn1d,
-            ne_kn1d,
-            vxi_kn1d,
-            par.incident_n0;
-            energies_eV=[par.neutral_energy_eV],
-            truncate=par.truncate,
-            max_gen=par.max_gen,
-            full_domain=par.full_domain,
-            config_path=config,
-            debrief=par.debrief
-        )
+    n0 = par.incident_n0
+    nH_cp, Sion_cp = try
+        solve(n0) = kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, vxi_kn1d, n0, par, config)
+        nH, Sion = solve(n0)
+        if par.normalization == :particle_balance
+            τp = min(10.0, par.τp_over_τe * IMAS.force_float64(IMAS.tau_e_thermal(dd; include_radiation=true, include_time_derivative=false)))
+            target = IMAS.trapz(volume, Float64.(cp1d.ion[1].density)) / τp
+            total = IMAS.trapz(volume, Sion)
+            total > 0.0 || throw(ErrorException("KN1D_lite gave no ionization: cannot normalize to particle balance"))
+            for _ in 1:5
+                abs(total / target - 1.0) <= par.balance_rtol && break
+                n0 *= target / total
+                nH, Sion = solve(n0)
+                total = IMAS.trapz(volume, Sion)
+            end
+            scale = target / total
+            nH, Sion = nH .* scale, Sion .* scale
+            n0 *= scale
+        end
+        nH, Sion
     finally
         rm(config; force=true)
     end
-
-    # Keep the source on the KN1D mesh: extrapolating deep-core tails can give
-    # negative or oscillating values after remapping.
-    nH_rev = KN1DJl.interp_1d(res.xH, res.nH, x_kn1d; fill_value=0.0)
-    Sion_rev = KN1DJl.interp_1d(res.xH, res.Sion, x_kn1d; fill_value=0.0)
-    nH_cp = reverse(max.(0.0, nH_rev))
-    Sion_cp = reverse(max.(0.0, Sion_rev))
-    length(nH_cp) == length(rho) || throw(DimensionMismatch("KN1D nH output length must match core profile grid"))
-    length(Sion_cp) == length(rho) || throw(DimensionMismatch("KN1D Sion output length must match core profile grid"))
 
     if par.debrief
         peak_cp = argmax(Sion_cp)
         @info "KN1D_lite" (
             ne_sep=ne_kn1d[1], Te_sep_eV=Te_kn1d[1], Ti_sep_eV=Ti_kn1d[1],
-            incident_n0=par.incident_n0, neutral_energy_eV=par.neutral_energy_eV, mesh_size=par.mesh_size,
-            peak_rho=rho[peak_cp], peak_Sion=Sion_cp[peak_cp], total_Sion=IMAS.trapz(cp1d.grid.volume, Sion_cp)
+            normalization=par.normalization, incident_n0=n0, neutral_energy_eV=par.neutral_energy_eV, mesh_size=par.mesh_size,
+            peak_rho=rho[peak_cp], peak_Sion=Sion_cp[peak_cp], total_Sion=IMAS.trapz(volume, Sion_cp)
         )
     end
 
