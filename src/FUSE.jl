@@ -7,6 +7,7 @@ import Plots
 using Plots
 using HelpPlots
 using Printf
+import KN1DJl
 using InteractiveUtils
 import LinearAlgebra
 using StaticArrays
@@ -128,6 +129,7 @@ include(joinpath("actors", "hcd", "pam_actor.jl"))
 include(joinpath("actors", "hcd", "nbi", "rabbit_actor.jl"))
 include(joinpath("actors", "hcd", "pl_simple_actor.jl"))
 include(joinpath("actors", "hcd", "neutral_fueling_actor.jl"))
+include(joinpath("actors", "hcd", "kn1d_lite_actor.jl"))
 include(joinpath("actors", "hcd", "sawteeth_source_actor.jl"))
 include(joinpath("actors", "hcd", "sources_actor.jl"))
 

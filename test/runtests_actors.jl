@@ -522,3 +522,31 @@ end
     @test ratio[(:EPED, :MTM)] > ratio[(:EPED, :MHD)]
     @test ratio[(:WPED, :MTM)] > ratio[(:WPED, :MHD)]
 end
+
+@testset "ActorKN1DLiteFueling" begin
+    # intended for DIII-D-sized devices (see the actor docstring)
+    ini, act = FUSE.case_parameters(:D3D, :default)
+    dd = IMAS.dd()
+    FUSE.init(dd, ini, act)
+    act.ActorKN1DLiteFueling.mesh_size = 10 # coarse mesh: fast, not converged
+    act.ActorKN1DLiteFueling.incident_n0 = 1e16
+    FUSE.ActorKN1DLiteFueling(dd, act)
+
+    cp1d = dd.core_profiles.profiles_1d[]
+    source = [s for s in dd.core_sources.source if s.identifier.name == "gas"][end].profiles_1d[]
+    S = source.electrons.particles
+    @test all(isfinite, S) && all(S .>= 0.0)
+    @test IMAS.trapz(cp1d.grid.volume, S) > 0.0
+    @test cp1d.grid.rho_tor_norm[argmax(S)] > 0.8 # neutrals are ionized near the edge
+    @test all(S .> 0.0) # source populated all the way to the axis
+    @test all(cp1d.neutral[1].density .>= 0.0)
+
+    # particle-balance normalization gives the same total source as NEUCG (ActorNeutralFueling)
+    gas_total(dd) = (cp1d = dd.core_profiles.profiles_1d[];
+        IMAS.trapz(cp1d.grid.volume, [s for s in dd.core_sources.source if s.identifier.name == "gas"][end].profiles_1d[].electrons.particles))
+    dd_neucg = deepcopy(dd)
+    FUSE.ActorNeutralFueling(dd_neucg, act)
+    act.ActorKN1DLiteFueling.normalization = :particle_balance
+    FUSE.ActorKN1DLiteFueling(dd, act)
+    @test gas_total(dd) ≈ gas_total(dd_neucg) rtol = 1e-6
+end
