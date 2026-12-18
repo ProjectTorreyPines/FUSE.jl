@@ -126,16 +126,8 @@ end
         @testset "CHEASE output files" begin
             @test isfile(joinpath(run_dir, "EXPEQ"))
             @test isfile(joinpath(run_dir, "datain"))
-            # CHEASE writes NGA unconditionally; _finalize reads pressure/q back from it
+            # CHEASE writes NGA unconditionally; the actor reads q (and plots p, q) from it
             @test isfile(joinpath(run_dir, "NGA"))
-        end
-
-        @testset "dd.equilibrium updated from CHEASE (NGA)" begin
-            eqt1d = dd.equilibrium.time_slice[].profiles_1d
-            @test all(isfinite, eqt1d.pressure)
-            @test all(isfinite, eqt1d.q)
-            @test length(eqt1d.pressure) == length(eqt1d.psi_norm)
-            @test length(eqt1d.q) == length(eqt1d.psi_norm)
         end
 
         @testset "chease_overrides guards" begin
@@ -239,9 +231,9 @@ end
             # :transfer (NCONVCS=1) re-meshes on MARS's geometric angle (GEOMCS_PLASMA), so the
             # harmonics are polar-angle Fourier modes regardless of CHEASE NER/NEGP, and even
             # for a supplied OUT*MAR.
-            @test FUSE.mars_nconvcs(:normal) == 0
-            @test FUSE.mars_nconvcs(:transfer) == 1
-            @test_throws ErrorException FUSE.mars_nconvcs(:bogus)
+            @test FUSE.MARS.mars_nconvcs(:normal) == 0
+            @test FUSE.MARS.mars_nconvcs(:transfer) == 1
+            @test_throws ErrorException FUSE.MARS.mars_nconvcs(:bogus)
             nl = FUSE.CHEASE.CHEASEnamelist()
             @test FUSE.mars_grid_type(nl, true; mars_coord=:transfer) == (26, "inverse_rhopolnorm_polar_fourier")
             @test FUSE.mars_grid_type(nl, false; mars_coord=:transfer) == (26, "inverse_rhopolnorm_polar_fourier")

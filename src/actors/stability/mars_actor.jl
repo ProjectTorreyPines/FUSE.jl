@@ -1,7 +1,7 @@
 using Interpolations
 import CHEASE
 import MARS
-using MARS: MARSnamelist, MarsOverrides
+using MARS: MARSnamelist, MarsOverrides, store_mode_scalars!, store_mode_structure!
 
 """
 MARS FEEDBACK `INCFEED` for each `par.feedback` mode (MARS manual Table 9). `INCFEED=0` makes
@@ -95,13 +95,8 @@ Base.@kwdef mutable struct FUSEparameters__ActorMars{T<:Real} <: ParametersActor
         "Could be useful for finding beta_N limits\"), so it rescales dP/dψ for the equilibrium THIS run " *
         "solves — no restart needed. That Fortran block is guarded by NBLOPT==0 (the default) and its " *
         "comment notes it \"works only if current I^* is given\", i.e. it is meant to be used with " *
-        "current_scaling=:fixed_ip (NCSCAL=2) or :fixed_q(NCSCAL=1)." * 
-        "Successive ActorMars calls on the SAME dd do NOT compound: " *
-        "update_equilibrium_from_chease! writes back only pressure and q, whereas EXPEQ is built from " *
-        "dpressure_dpsi / f_df_dpsi / boundary.outline, which it leaves untouched (only pressure[end] " *
-        "feeds back, a ~0.1% effect) — a same-dd scan was measured identical to a fresh-dd scan to 4 " *
-        "decimals. That would change if the write-back is ever extended to dpressure_dpsi or f_df_dpsi. " *
-        "Cannot be combined with chease_overrides.CFBAL."; default=1.0)
+        "current_scaling=:fixed_ip (NCSCAL=2) or :fixed_q(NCSCAL=1). Successive ActorMars calls on the SAME dd " *
+        "do not compound: CHEASE results are not written back to dd.equilibrium."; default=1.0)
     chease_relax::Entry{Float64} = Entry{Float64}("-",
         "Under-relaxation of CHEASE's nonlinear Grad-Shafranov iteration (CHEASE namelist RELAX; " *
         "0 = none). RELAX is a standard CHEASE input; the MARS-Q CHEASE presets 0.2 (mainstream " *
@@ -318,18 +313,16 @@ function _step(actor::ActorMars)
         if par.run_equilibrium
             @info "Running CHEASE equilibrium solver with EQDSK=$(par.EQDSK)."
             run_CHEASE(dd, par, chease_namelist; plt)
-            # Overwrite dd.equilibrium with CHEASE's own recomputed pressure/q (from NGA)
-            # here rather than in _finalize, so the whole equilibrium story — solve,
-            # write back to dd, draw before/after — stays in one place with one live
-            # figure handle. Must run before the clear_workdir cleanup below.
-            update_equilibrium_from_chease!(dd, par, chease_namelist; plt)
+            plt === nothing || plot_chease_equilibrium!(plt, dd, par, chease_namelist)
         end
 
         # run MARS
         if par.run_MHD
             if !ismissing(par, :m_max_margin)
                 n_tor = abs(mars_namelist.BASIC.RNTOR)
-                mars_namelist.BASIC.M2 = ceil(Int, n_tor * maximum(abs, dd.equilibrium.time_slice[].profiles_1d.q)) + par.m_max_margin
+                # CHEASE's own q when it has run here (NGA), else the q of dd
+                q = isfile("NGA") ? parse_NGA("NGA")[4] : dd.equilibrium.time_slice[].profiles_1d.q
+                mars_namelist.BASIC.M2 = ceil(Int, n_tor * maximum(abs, q)) + par.m_max_margin
             end
             if par.eigenvalue_search == :most_unstable
                 actor.mars_outputs, actor.search = search_most_unstable!(dd, par, mars_namelist)
@@ -372,9 +365,8 @@ When `par.do_plot`, displays the eigenmode harmonic profiles `|Q_m|(s)` for each
 MARS actually wrote (ξ⊥, v¹, b¹); the same plots are available on demand via
 `plot(actor; quantity=...)` — see [`plot_ActorMars`](@ref).
 
-Does nothing if MARS was not run (e.g. an equilibrium-only run). The `dd.equilibrium`
-write-back from CHEASE happens in [`_step`](@ref), not here — see
-[`update_equilibrium_from_chease!`](@ref).
+Does nothing if MARS was not run (e.g. an equilibrium-only run). `dd.equilibrium` is not
+updated with CHEASE's results.
 """
 function _finalize(actor::ActorMars)
     dd = actor.dd
@@ -554,8 +546,8 @@ function run_CHEASE(dd::IMAS.DD, par, chease_namelist; plt=nothing)
     # in configure_coils!, which run_MARS reaches only with feedback on. IFEED is unknown here —
     # locating the coil surface is configure_coils!'s job — so the coil surface appears as one of
     # the grey surfaces, with the coils themselves marked for reference.
-    # Guarded because CHEASE has converged by this point but update_equilibrium_from_chease! has
-    # not yet written its results back to dd: a backend problem must not discard a good equilibrium.
+    # Guarded: CHEASE has converged by this point, and a plotting backend problem must not
+    # discard a good equilibrium.
     if par.do_plot
         try
             coils = par.feedback != :none && !isempty(dd.coils_non_axisymmetric.coil) ?
@@ -592,7 +584,7 @@ function run_MARS(dd::IMAS.DD, par, mars_namelist)
               "mars_coord=:transfer sets NCONVCS=1 — overriding mars_coord to :normal")
         par.mars_coord = :normal
     end
-    setfield!(mars_namelist.NUMERIC, :NCONVCS, mars_nconvcs(par.mars_coord))
+    setfield!(mars_namelist.NUMERIC, :NCONVCS, MARS.mars_nconvcs(par.mars_coord))
 
     # Initial eigenvalue guess, owned by par.growth_rate_guess as [Re, Im] (a single element is a real guess)
     mars_namelist.BASIC.TALPHA1 = complex(par.growth_rate_guess...)
@@ -748,77 +740,35 @@ function parse_NGA(filename::AbstractString)
 end
 
 """
-    update_equilibrium_from_chease!(dd::IMAS.DD, par, chease_inputs; plt=nothing)
+    plot_chease_equilibrium!(plt, dd::IMAS.DD, par, chease_inputs)
 
-Overwrite `dd.equilibrium.time_slice[].profiles_1d` pressure and q with CHEASE's own
-recomputed profiles, read from the `NGA` file CHEASE writes on every run.
+Overlay CHEASE's recomputed pressure and q (read from the `NGA` file CHEASE writes on every
+run) onto the "before CHEASE" figure `plt` created in [`_step`](@ref). `dd` is not modified:
+the profiles go into a copy of `dd.equilibrium` that is only plotted.
 
 `NGA` carries CHEASE-normalized pressure, converted back to SI here using the `B0EXP`
-from the namelist actually used. When `plt` is a figure handle (the "before CHEASE" plot
-created in [`_step`](@ref)), the post-CHEASE profiles are overlaid onto it.
-
-No-op (with a warning) if `NGA` is absent, e.g. when `clear_workdir` removed it.
+from the namelist actually used.
 """
-function update_equilibrium_from_chease!(dd::IMAS.DD, par, chease_inputs; plt=nothing)
-    nga_file = joinpath(par.save_dir, "NGA")
-    if !isfile(nga_file)
-        @warn "$nga_file not found (clear_workdir may have removed it) — dd.equilibrium not updated from CHEASE."
-        return nothing
-    end
-
-    csm, p_raw, _, q_new = parse_NGA(nga_file)
+function plot_chease_equilibrium!(plt, dd::IMAS.DD, par, chease_inputs)
+    csm, p_raw, _, q_new = parse_NGA(joinpath(par.save_dir, "NGA"))
     psi_norm_chease = csm .^ 2   # CSM assumed = s = sqrt(psi_norm)
 
     p_new = p_raw .* chease_inputs.B0EXP^2 ./ IMAS.mks.μ_0
 
-    eqt1d = dd.equilibrium.time_slice[].profiles_1d
+    eq = deepcopy(dd).equilibrium
+    eqt1d = eq.time_slice[].profiles_1d
     psi_norm_dd = eqt1d.psi_norm
 
     eqt1d.pressure = IMAS.interp1d(psi_norm_chease, p_new).(psi_norm_dd)
     eqt1d.q = IMAS.interp1d(psi_norm_chease, q_new).(psi_norm_dd)
 
-    # "after" half of the before/after comparison, drawn onto the handle from _step
-    if plt !== nothing
-        FUSE.Plots.plot!(plt, dd.equilibrium; label="after CHEASE", linewidth=2.5)
-        _label_recipe_series!(plt, "after CHEASE")
-    end
+    FUSE.Plots.plot!(plt, eq; label="after CHEASE", linewidth=2.5)
+    _label_recipe_series!(plt, "after CHEASE")
 
     return nothing
 end
 
 
-"""
-    store_mode_scalars!(mode, out::MARS.MarsOutputs, τA0::Real)
-
-Store the MARS eigenvalue scalars into one `toroidal_mode`: toroidal mode number, and
-growth rate / frequency converted from MARS's Alfvén-normalized eigenvalue to SI using
-the on-axis Alfvén time `τA0`.
-"""
-function store_mode_scalars!(mode, out::MARS.MarsOutputs, τA0::Real)
-    mode.n_tor = out.n_tor
-    # A linear response run has no eigenvalue (empty RESULT.OUT -> NaN in run_MARS): leave
-    # growthrate/frequency unset rather than writing NaN into dd.
-    if isfinite(out.growthrate) && isfinite(out.frequency)
-        mode.growthrate = out.growthrate / τA0         # [1/s]
-        mode.frequency = out.frequency / τA0 / (2π)    # [Hz] (MARS gives angular frequency ω·τ_A)
-    end
-    mode.perturbation_type.name = "MHD"
-    mode.perturbation_type.description = "MARS-F/Q linear MHD eigenmode"
-    return nothing
-end
-
-
-"""
-    mars_nconvcs(mars_coord::Symbol) -> Int
-
-MARS `NCONVCS` for `par.mars_coord`: `:normal -> 0` (stay in CHEASE's poloidal angle),
-`:transfer -> 1` (rebuild the mesh on the geometric poloidal angle, newrun.inc:449).
-"""
-function mars_nconvcs(mars_coord::Symbol)
-    mars_coord == :normal && return 0
-    mars_coord == :transfer && return 1
-    error("Unknown mars_coord: $mars_coord. Supported values are :normal and :transfer.")
-end
 
 
 """
@@ -872,110 +822,6 @@ function mars_grid_type(chease_inputs, run_equilibrium::Bool; mars_coord::Symbol
               "counterpart — leaving mhd_linear grid_type unset."
         return nothing
     end
-end
-
-
-"""
-    store_mode_structure!(mode, ms::MARS.MarsModeStructure, τA_profile::AbstractVector; grid_type=nothing)
-
-Store the MARS eigenfunction into `mode.plasma`: the `(s, m)` harmonic grid, the Alfvén-time
-profile, the real-space `R(s,χ)`/`Z(s,χ)` geometry used for R,Z-space plotting, the
-displacement harmonics (perpendicular/parallel), and the perturbed velocity when MARS wrote
-`VPLASMA.OUT`. Also records the dominant poloidal harmonic on `mode`.
-
-`grid_type` is the `(index, name)` pair from [`mars_grid_type`](@ref); when `nothing`, the DD
-`grid_type` is left unset rather than asserting an unverified poloidal-angle convention.
-"""
-function store_mode_structure!(mode, ms::MARS.MarsModeStructure, τA_profile::AbstractVector; grid_type=nothing)
-    pl = mode.plasma
-
-    # radial label s = sqrt(ψ_norm) (dim1), poloidal Fourier modes m (dim2).
-    # The poloidal angle convention (SFL vs equal-arc) comes from CHEASE's NER/NEGP —
-    # see mars_grid_type; left unset when it cannot be established.
-    if grid_type !== nothing
-        pl.grid_type.index, pl.grid_type.name = grid_type
-    end
-    pl.grid.dim1 = ms.s
-    pl.grid.dim2 = ms.m_pol
-
-    # Alfvén time profile τ_A(s) on the MARS radial grid
-    pl.tau_alfven = τA_profile
-
-    # Real-space flux-surface geometry R(s,χ), Z(s,χ) for plotting the mode in R,Z space.
-    # The displacement harmonics ξₘ(s) live on (s, m); reconstruct ξ(s,χ)=Σₘ ξₘ(s)·e^{imχ}
-    # on this same χ grid and evaluate at (R, Z) to plot.
-    cs = pl.coordinate_system
-    cs.grid_type.index = 2   # inverse: radial label (dim1) and poloidal angle (dim2)
-    cs.grid_type.name = "inverse"
-    cs.grid.dim1 = ms.s
-    cs.grid.dim2 = ms.chi
-    cs.r = ms.R
-    cs.z = ms.Z
-
-    # dominant poloidal harmonic = the one with the largest normal displacement
-    idom = argmax(vec(maximum(abs.(ms.xi1); dims=1)))
-    mode.m_pol_dominant = ms.m_pol[idom]
-
-    # displacement ξ: normal contravariant component -> perpendicular, parallel-like -> parallel
-    pl.displacement_perpendicular.real = real.(ms.xi1)
-    pl.displacement_perpendicular.imaginary = imag.(ms.xi1)
-    pl.displacement_parallel.real = real.(ms.xi3)
-    pl.displacement_parallel.imaginary = imag.(ms.xi3)
-
-    # perturbed velocity (3 contravariant components), if MARS wrote VPLASMA.OUT
-    if ms.v1 !== nothing
-        pl.velocity_perturbed.coordinate1.real = real.(ms.v1)
-        pl.velocity_perturbed.coordinate1.imaginary = imag.(ms.v1)
-        pl.velocity_perturbed.coordinate2.real = real.(ms.v2)
-        pl.velocity_perturbed.coordinate2.imaginary = imag.(ms.v2)
-        pl.velocity_perturbed.coordinate3.real = real.(ms.v3)
-        pl.velocity_perturbed.coordinate3.imaginary = imag.(ms.v3)
-    end
-
-    # perturbed magnetic field [T], if MARS wrote BPLASMA.OUT. Unlike ξ and v this spans
-    # plasma+vacuum, so it is split across the two DD nodes that exist for exactly that:
-    # coordinate1 is the DD's "first coordinate (radial)", i.e. b-normal.
-    if ms.b1 !== nothing
-        ns_plasma = length(ms.s)
-
-        pl.b_field_perturbed.coordinate1.real = real.(ms.b1[1:ns_plasma, :])
-        pl.b_field_perturbed.coordinate1.imaginary = imag.(ms.b1[1:ns_plasma, :])
-        pl.b_field_perturbed.coordinate2.real = real.(ms.b2[1:ns_plasma, :])
-        pl.b_field_perturbed.coordinate2.imaginary = imag.(ms.b2[1:ns_plasma, :])
-        pl.b_field_perturbed.coordinate3.real = real.(ms.b3[1:ns_plasma, :])
-        pl.b_field_perturbed.coordinate3.imaginary = imag.(ms.b3[1:ns_plasma, :])
-
-        # Vacuum region. BPLASMA's vacuum rows live on MARS's OWN vacuum grid (namelist NV),
-        # which is NOT in general the CHEASE vacuum grid carried by RMZM_F.OUT (Ns2 = NVEQ1-1).
-        # They coincide only when NV == Ns2; overriding NV makes the counts differ. Storing the
-        # rows against the RMZM_F grid in that case would silently pair b-field values with the
-        # wrong radial coordinates, so only store when the two actually agree.
-        n_vac_rows = size(ms.b1, 1) - ns_plasma
-        n_vac_grid = length(ms.s_full) - ns_plasma
-        if n_vac_rows > 0
-            if n_vac_rows == n_vac_grid
-                vac = mode.vacuum
-                if grid_type !== nothing
-                    vac.grid_type.index, vac.grid_type.name = grid_type
-                end
-                vac.grid.dim1 = ms.s_full[ns_plasma+1:end]
-                vac.grid.dim2 = ms.m_pol
-                vac.b_field_perturbed.coordinate1.real = real.(ms.b1[ns_plasma+1:end, :])
-                vac.b_field_perturbed.coordinate1.imaginary = imag.(ms.b1[ns_plasma+1:end, :])
-                vac.b_field_perturbed.coordinate2.real = real.(ms.b2[ns_plasma+1:end, :])
-                vac.b_field_perturbed.coordinate2.imaginary = imag.(ms.b2[ns_plasma+1:end, :])
-                vac.b_field_perturbed.coordinate3.real = real.(ms.b3[ns_plasma+1:end, :])
-                vac.b_field_perturbed.coordinate3.imaginary = imag.(ms.b3[ns_plasma+1:end, :])
-            else
-                @warn "BPLASMA.OUT has $n_vac_rows vacuum rows (MARS NV grid) but RMZM_F.OUT " *
-                      "provides $n_vac_grid vacuum grid points (CHEASE NVEQ1-1); these are different " *
-                      "grids, so the vacuum perturbed field is NOT stored in dd.mhd_linear " *
-                      "(the plasma region is stored normally). Set MARS NV to match to store both."
-            end
-        end
-    end
-
-    return nothing
 end
 
 
@@ -1198,7 +1044,7 @@ function configure_coils!(mars_namelist, dd::IMAS.DD, par)
     R0EXP, R00, Z00 = MARS.read_OUTRMAR_header("OUTRMAR")
     surfaces = 2:min(mars_namelist.BASIC.NV, length(s))
     IFEED, FCCHI, FWCHI, dist = MARS.coil_feed_params(R, Z, R0EXP, coils;
-        nconvcs=mars_nconvcs(par.mars_coord), origin=(R00, Z00), surfaces)
+        nconvcs=MARS.mars_nconvcs(par.mars_coord), origin=(R00, Z00), surfaces)
 
     fb = mars_namelist.FEEDBACK
     ncoil = size(coils, 1)
