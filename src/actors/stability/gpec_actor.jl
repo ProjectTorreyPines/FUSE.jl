@@ -3,7 +3,7 @@
 #= ========= =#
 @actor_parameters_struct ActorGPEC{T} begin
     nn_low::Entry{Int} = Entry{Int}("-", "Lowest toroidal mode number n"; default=1, check=x -> @assert x >= 1 "must be: nn_low >= 1")
-    nn_high::Entry{Int} = Entry{Int}("-", "Highest toroidal mode number n (each extra n adds substantially to the runtime)"; default=1)
+    nn_high::Entry{Int} = Entry{Int}("-", "Highest toroidal mode number n; all n in nn_low:nn_high are solved together, which changes the edge truncation and so δW of each n (see the actor docstring)"; default=1)
     psilow::Entry{T} = Entry{T}("-", "Inner boundary of the radial domain in normalized poloidal flux"; default=1e-4)
     psihigh::Entry{T} = Entry{T}("-", "Outer boundary of the radial domain in normalized poloidal flux"; default=0.994)
     dW_edge_scan_start::Entry{T} =
@@ -26,7 +26,7 @@
     integrator::Switch{Symbol} = Switch{Symbol}(
         [:forward, :riccati],
         "-",
-        "Euler-Lagrange integrator: `:forward` (runtime ~n³) or `:riccati`, which also builds the tearing Δ′ matrix (runtime ~n⁶)";
+        "Euler-Lagrange integrator: `:forward` (runtime ~n³) or `:riccati`, which also builds the tearing Δ′ matrix (runtime ~n⁶) when a single n is solved (nn_low = nn_high)";
         default=:forward)
     wall::Switch{Symbol} = Switch{Symbol}([:nowall, :conformal], "-", "Ideal conducting wall"; default=:nowall)
     wall_standoff_fraction::Entry{T} =
@@ -57,6 +57,15 @@ Evaluates the ideal MHD stability of the equilibrium in `dd.equilibrium.time_sli
 [GPEC](https://github.com/OpenFUSIONToolkit/GPEC): the free-boundary total energy δW of the least-stable
 mode for each toroidal mode number n = `nn_low:nn_high`. δW < 0 means the plasma is ideal-MHD unstable to that n.
 With `local_stability_flag`, it also evaluates the local Mercier and ballooning stability of each flux surface.
+
+All n in `nn_low:nn_high` are solved together, and GPEC treats a single n and several n differently:
+
+  - with a single n the plasma edge is truncated just outside the last rational surface of that n
+    (GPEC's `truncate_at_rational_offset`); with several n the domain extends to `psihigh` instead.
+    δW of an external mode is sensitive to this, so the δW of a given n differs between the two;
+  - `integrator = :riccati` builds the tearing Δ′ matrix (`actor.ffs.delta_prime`) only with a single n.
+
+To get per-n values that do not depend on the range, run the actor once per n with `nn_low = nn_high`.
 
 GPEC is an optional dependency: load it with `using GeneralizedPerturbedEquilibrium` before running this actor.
 
