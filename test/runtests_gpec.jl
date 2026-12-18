@@ -21,11 +21,19 @@ using Test
     @test mode.energy_perturbed == actor.δW[1].second
     @test isfinite(mode.energy_perturbed)
 
-    # the Riccati integrator gives the same δW as the default Forward one
+    # each n is solved on its own: adding n=2 leaves δW of n=1 unchanged
     @test act.ActorGPEC.integrator == :forward
+    multi = FUSE.ActorGPEC(deepcopy(dd), act; nn_high=2)
+    @test first.(multi.δW) == [1, 2]
+    @test length(multi.ffs) == 2
+    @test multi.δW[1].second ≈ actor.δW[1].second rtol = 1e-8
+    @test isfinite(multi.δW[2].second)
+
+    # the Riccati integrator gives the same δW as the default Forward one, and builds the Δ′ matrix
     riccati = FUSE.ActorGPEC(deepcopy(dd), act; integrator=:riccati)
-    @test riccati.δW[1].first == 1
     @test riccati.δW[1].second ≈ actor.δW[1].second rtol = 1e-3
+    delta_prime = only(riccati.ffs).delta_prime
+    @test delta_prime !== nothing && !isempty(delta_prime.matrix)
 
     # the default poloidal harmonic range is converged: widening it barely changes δW
     wide = FUSE.ActorGPEC(deepcopy(dd), act; delta_mlow=8, delta_mhigh=8)
