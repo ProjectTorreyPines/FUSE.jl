@@ -143,7 +143,7 @@ function setup_ec(ecb::IMAS.ec_launchers__beam, eqt::IMAS.equilibrium__time_slic
         resonance = IMAS.ech_resonance(eqt)
         ecb.frequency.time = [-Inf]
         ecb.frequency.data = [resonance.frequency]
-        ecb.mode = resonance.mode == "X" ? -1 : 1
+        IMAS.ec_wave_mode!(ecb, resonance.mode == "X" ? -1 : 1)
     end
     # Pick a reasonable launch location
     if ismissing(ecb.launching_position, :r) || ismissing(ecb.launching_position, :z)
