@@ -193,7 +193,7 @@ function init_pl!(dd::IMAS.DD, ini::ParametersAllInits, act::ParametersAllActors
         pll.shape.type.index = IMAS.name_2_index(pll.shape)[ini_pll.shape]
         pll.shape.size = ini_pll.size
         resize!(pll.species, 1)
-        pll.species[1].label = string(ini_pll.species)
+        pll.species[1].name = string(ini_pll.species)
 
         if populate_time_slice
             radius = ini_pll.size[1]
@@ -214,7 +214,7 @@ function init_pl!(dd::IMAS.DD, ini::ParametersAllInits, act::ParametersAllActors
             pellet.layer[1].thickness = radius
             resize!(pellet.layer[1].species, length(labels))
             for (sp, label, fraction) in zip(pellet.layer[1].species, labels, fractions)
-                sp.label = label
+                sp.name = label
                 sp.fraction = fraction
             end
         end

@@ -238,7 +238,7 @@ function _finalize(actor::ActorTJLFEP{D,P}) where {D<:Real,P<:Real}
     m1d = resize!(model.profiles_1d)
     m1d.grid_flux.rho_tor_norm = collect(res.rho)
     ion = resize!(m1d.ion, 1)[1]
-    ion.label = ismissing(ep_ion, :label) ? "EP" : ep_ion.label
+    ion.name = ismissing(ep_ion, :name) ? "EP" : ep_ion.name
     ion.particles.flux = res.flux_particle .* 1e19              # m^-2 s^-1
     ion.energy.flux = res.flux_energy .* keV19_to_Pa           # W/m^2 (keV·10^19 m^-2 s^-1 -> W/m^2)
 
@@ -280,7 +280,7 @@ The EP/alpha species is auto-detected by element (helium, `z_n ≈ 2`); override
         isep = something(findfirst(k -> is_he(cp1d.ion[k]), eachindex(cp1d.ion)),
             argmax([maximum(dfast(ion)) for ion in cp1d.ion]))
     end
-    lab = cp1d.ion[isep].label
+    lab = cp1d.ion[isep].name
 
     # classical (unlimited) slowing-down alpha profile from the dd_out background plasma
     inp = ALPHA.AlphaInput(ddo, rho; E_alpha=E_alpha)

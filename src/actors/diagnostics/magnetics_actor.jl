@@ -28,7 +28,7 @@ The actor calls `IMAS.magnetics!` to:
 
 Key outputs:
 - Magnetic flux loop signals in `dd.magnetics.flux_loop`
-- Magnetic probe measurements in `dd.magnetics.bpol_probe`
+- Magnetic probe measurements in `dd.magnetics.b_field_pol_probe`
 - Time-dependent diagnostic data for validation and analysis
 
 !!! note

@@ -259,9 +259,9 @@ function fixed_pinned_optim_coils(actor::ActorPFactive{D,P}; zero_currents::Bool
         pfcoil = GS_IMAS_pf_active__coil(coil, coil_tech, par.green_model)
         if :shaping ∉ [IMAS.index_2_name(coil.function)[f.index] for f in coil.function]
             push!(fixed_coils, pfcoil)
-        elseif coil.identifier == "optim"
+        elseif coil.name == "optim"
             push!(optim_coils, pfcoil)
-        elseif coil.identifier == "fixed"
+        elseif coil.name == "fixed"
             push!(fixed_coils, pfcoil)
         else
             push!(pinned_coils, pfcoil)
@@ -269,9 +269,9 @@ function fixed_pinned_optim_coils(actor::ActorPFactive{D,P}; zero_currents::Bool
     end
 
     # push!(fixed_coils, popat!(optim_coils,1))
-    # VacuumFields.imas(fixed_coils[end]).identifier = "fixed"
+    # VacuumFields.imas(fixed_coils[end]).name = "fixed"
     # push!(fixed_coils, popat!(optim_coils,length(optim_coils)))
-    # VacuumFields.imas(fixed_coils[end]).identifier = "fixed"
+    # VacuumFields.imas(fixed_coils[end]).name = "fixed"
 
     return (fixed_coils=fixed_coils, pinned_coils=pinned_coils, optim_coils=optim_coils)
 end

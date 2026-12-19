@@ -692,7 +692,7 @@ function plot_plasma_overview(dd::IMAS.DD, time0::Float64=dd.global_time;
         if dd1 === nothing
             if !ismissing(dd.pulse_schedule.flux_control, :time)
                 plot!(dd.pulse_schedule.flux_control.time,
-                    dd.pulse_schedule.flux_control.i_plasma.reference / 1E6;
+                    dd.pulse_schedule.flux_control.ip.reference / 1E6;
                     seriestype=:time,
                     color=:black,
                     label="Ip reference [MA]",
@@ -851,7 +851,7 @@ function plot_plasma_overview(dd::IMAS.DD, time0::Float64=dd.global_time;
             # rotation_frequency_tor_sonic is the ExB frequency ω_E = -dΦ/dψ, not a species toroidal rotation
             rotation_title = "ExB Rotation ω_E [Krad/s]"
         else
-            rotation_title = "$(isempty(cp1d.ion) ? "Ion" : cp1d.ion[1].label) Toroidal Rotation [Krad/s]"
+            rotation_title = "$(isempty(cp1d.ion) ? "Ion" : cp1d.ion[1].name) Toroidal Rotation [Krad/s]"
         end
         plot!(; title=rotation_title, xlabel="", ylabel="", label="")
 

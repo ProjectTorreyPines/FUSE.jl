@@ -387,7 +387,7 @@ function _seeded_psizr_dd(; n=65, p0=1.0e4)
     eqt1d.f = fill(2.0 * 1.6955, npsi)
     eqt.global_quantities.magnetic_axis.r = 1.70
     eqt.global_quantities.magnetic_axis.z = 0.0
-    eqt.global_quantities.psi_axis = -1.0
+    eqt.global_quantities.psi_magnetic_axis = -1.0
     eqt.global_quantities.psi_boundary = 0.35
 
     return dd
@@ -426,7 +426,7 @@ end
 @testset "psizr commit keeps the equilibrium source profiles" begin
     # ActorFRESCO builds its source term with FRESCO.PressureJt(dd; ...), which
     # defaults to j_p_from=:equilibrium and therefore reads
-    # equilibrium.profiles_1d.pressure / .j_tor. Zeroing those on commit — even
+    # equilibrium.profiles_1d.pressure / .j_phi. Zeroing those on commit — even
     # only on the first step — hands FRESCO p=0, Jt=0: it solves a vacuum field,
     # finds no closed boundary, and flux_bounds! assigns nothing into a Float64.
     # The inherited profiles are a perfectly good seed for flux_surfaces; keep them.
@@ -444,7 +444,7 @@ end
     eqt1d = dd.equilibrium.time_slice[].profiles_1d
     @test maximum(eqt1d.pressure) > 0.0
     @test maximum(abs, eqt1d.f_df_dpsi) > 0.0
-    @test maximum(abs, eqt1d.j_tor) > 0.0
+    @test maximum(abs, eqt1d.j_phi) > 0.0
 
     # the actual consumer: FRESCO must see a non-zero pressure profile
     profile = FRESCO.PressureJt(dd; grid=:psi_norm)

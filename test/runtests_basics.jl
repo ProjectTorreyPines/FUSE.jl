@@ -100,7 +100,7 @@ end
     dd = IMAS.dd()
     bop = dd.balance_of_plant
     bop.time = [0.0]
-    bop.power_plant.power_cycle_type = "rankine"
+    bop.power_plant.power_cycle_type.name = "rankine"
     bop.power_plant.total_heat_supplied = [2.5e9]
     bop.power_plant.power_electric_generated = [1.0e9]
     bop.power_electric_net = [8.0e8]

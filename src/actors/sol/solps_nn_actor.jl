@@ -280,7 +280,7 @@ function _finalize(actor::ActorSOLPSNN)
         end
         if haskey(preds, :ti) && preds[:ti] isa AbstractMatrix
             resize!(ep.ion, 1)
-            ep.ion[1].label = "D+"
+            ep.ion[1].name = "D+"
             ep.ion[1].z_ion = 1.0
             SOLPSNN.add_ggd_field!(ep.ion[1].temperature, preds[:ti]; grid_index, order=ggd_order)
         end

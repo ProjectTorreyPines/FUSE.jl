@@ -149,7 +149,7 @@ end
             mode = dd.mhd_linear.time_slice[].toroidal_mode[1]
 
             # growth rate & frequency (converted to SI in _finalize)
-            @test mode.n_tor == -1
+            @test mode.n_phi == -1
             @test isfinite(mode.growthrate)
             @test isfinite(mode.frequency)
 

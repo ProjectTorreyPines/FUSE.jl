@@ -134,7 +134,7 @@ else
             src.identifier.index = 2
             gq = resize!(src.global_quantities, 1)[1]
             gq.time = 0.5
-            gq.torque_tor = 1.234
+            gq.torque_phi = 1.234
             return dd
         end
         v = sqrt(2 * 80.0e3 * IMAS.mks.e / (2.0 * IMAS.mks.m_u))

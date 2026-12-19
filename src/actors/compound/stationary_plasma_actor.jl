@@ -140,9 +140,9 @@ function _step(actor::ActorStationaryPlasma)
         ps = plot(dd.core_sources; color=:gray, label="")
 
         println("initial")
-        @printf("Jtor0  = %.2f MA/m²\n", getproperty(dd.core_profiles.profiles_1d[], :j_tor, [0.0])[1] / 1e6)
+        @printf("Jtor0  = %.2f MA/m²\n", getproperty(dd.core_profiles.profiles_1d[], :j_phi, [0.0])[1] / 1e6)
         @printf("P0     = %.2f kPa\n", getproperty(dd.core_profiles.profiles_1d[], :pressure, [0.0])[1] / 1e3)
-        @printf("βn_MHD = %.2f\n", dd.equilibrium.time_slice[].global_quantities.beta_normal)
+        @printf("βn_MHD = %.2f\n", dd.equilibrium.time_slice[].global_quantities.beta_tor_norm)
         @printf("βn_tot = %.2f\n", @ddtime(dd.summary.global_quantities.beta_tor_norm.value))
         @printf("ne_ped = %.2e m⁻³\n", @ddtime(dd.summary.local.pedestal.n_e.value))
         @printf("Te_ped = %.2e eV\n", @ddtime(dd.summary.local.pedestal.t_e.value))
@@ -181,13 +181,13 @@ function _step(actor::ActorStationaryPlasma)
         while length(total_error) < 2 || (total_error[end] > par.convergence_error)
 
             # get current and pressure profiles before updating them
-            j_tor_before = cp1d.j_tor
+            j_tor_before = cp1d.j_phi
             pressure_before = cp1d.pressure
 
             error_te_sep = stationary_pass!(actor, prog, total_error)
 
             # evaluate change in current and pressure profiles after the update
-            j_tor = cp1d.j_tor
+            j_tor = cp1d.j_phi
             dj2 = (k, x) -> (j_tor[k] .- j_tor_before[k])^2
             j2 = (k, x) -> j_tor_before[k]^2
             error_jtor = trapz(cp1d.grid.area, dj2) / trapz(cp1d.grid.area, j2)
@@ -204,9 +204,9 @@ function _step(actor::ActorStationaryPlasma)
                 plot!(ps, dd.core_sources; label="", legend=nothing)
 
                 @printf("\n")
-                @printf(" Jtor0 = %.2f MA m²\n", cp1d.j_tor[1] / 1e6)
+                @printf(" Jtor0 = %.2f MA m²\n", cp1d.j_phi[1] / 1e6)
                 @printf("    P0 = %.2f kPa\n", cp1d.pressure[1] / 1e3)
-                @printf("βn_MHD = %.2f\n", dd.equilibrium.time_slice[].global_quantities.beta_normal)
+                @printf("βn_MHD = %.2f\n", dd.equilibrium.time_slice[].global_quantities.beta_tor_norm)
                 @printf("βn_tot = %.2f\n", @ddtime(dd.summary.global_quantities.beta_tor_norm.value))
                 @printf("ne_ped = %.2e m⁻³\n", @ddtime(dd.summary.local.pedestal.n_e.value))
                 @printf("Te_ped = %.2e eV\n", @ddtime(dd.summary.local.pedestal.t_e.value))
@@ -348,13 +348,13 @@ function stationary_sensitivity!(actor::ActorStationaryPlasma, prog, total_error
             fm.reuse_solution = true
         end
         for iteration in 1:(4 * max(par.max_iterations, 1))
-            dj_before = partials_matrix(cp1d.j_tor)
+            dj_before = partials_matrix(cp1d.j_phi)
             dp_before = partials_matrix(cp1d.pressure)
 
             stationary_pass!(actor, prog, total_error)
             skipped = IMAS.replace_values!(dd, solution)
 
-            dj = partials_matrix(cp1d.j_tor)
+            dj = partials_matrix(cp1d.j_phi)
             dp = partials_matrix(cp1d.pressure)
             area = dual_values(cp1d.grid.area)
             volume = dual_values(cp1d.grid.volume)

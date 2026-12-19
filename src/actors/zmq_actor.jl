@@ -276,7 +276,7 @@ function receive!(actor::ActorZMQ)
     gs_has_eq = !isempty(msg.psizr) && !all(iszero, msg.psizr)
     if msg.has_Ip_latest && (gs_has_eq || msg.Ip_latest != 0.0)
         ps_fc = dd.pulse_schedule.flux_control
-        IMAS.set_time_array(ps_fc.i_plasma, :reference, dd.global_time, f_I * msg.Ip_latest)  # wire COCOS -> 11
+        IMAS.set_time_array(ps_fc.ip, :reference, dd.global_time, f_I * msg.Ip_latest)  # wire COCOS -> 11
     elseif msg.has_Ip_latest
         @warn "ActorZMQ: GSLite sent Ip_latest=0 with an empty psizr at t=$(dd.global_time) s — keeping FUSE's pulse_schedule Ip"
     end
@@ -587,7 +587,7 @@ function receive!(actor::ActorZMQ)
             p2d.grid.dim2 = dim2
             p2d.psi = psi_rz
             p2d.grid_type.index = 1  # rectangular grid
-            for f in (:b_field_r, :b_field_z, :b_field_tor, :j_tor, :j_parallel, :theta)
+            for f in (:b_field_r, :b_field_z, :b_field_phi, :j_phi, :j_parallel, :theta)
                 if IMAS.hasdata(p2d, f)
                     empty!(p2d, f)
                 end
@@ -644,7 +644,7 @@ function receive!(actor::ActorZMQ)
             # Set global quantities
             eqt.global_quantities.magnetic_axis.r = axis_result.RA
             eqt.global_quantities.magnetic_axis.z = axis_result.ZA
-            eqt.global_quantities.psi_axis = Ψaxis
+            eqt.global_quantities.psi_magnetic_axis = Ψaxis
             eqt.global_quantities.psi_boundary = Ψbnd
 
             # Run full flux_surfaces to get all 1D profiles (gm1, gm9, q, volume, etc.)
@@ -677,7 +677,7 @@ function receive!(actor::ActorZMQ)
             end
             eqt.global_quantities.magnetic_axis.r = axis_result.RA
             eqt.global_quantities.magnetic_axis.z = axis_result.ZA
-            eqt.global_quantities.psi_axis = Ψaxis
+            eqt.global_quantities.psi_magnetic_axis = Ψaxis
             eqt.global_quantities.psi_boundary = Ψbnd
 
             @info "ActorZMQ: updated boundary from psizr ($(nR)×$(nZ))"
@@ -972,7 +972,7 @@ Current-density-weighted average poloidal flux:
 function _compute_psipla(eqt)
     eqt1d = eqt.profiles_1d
     psi = eqt1d.psi
-    j_tor = eqt1d.j_tor
+    j_tor = eqt1d.j_phi
     volume = eqt1d.volume
     nv = length(volume)
     if nv < 2

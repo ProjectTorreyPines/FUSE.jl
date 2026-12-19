@@ -257,14 +257,14 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
         if !ismissing(ion, :temperature)
             n_bad = count(x -> !isfinite(x) || x < 1.0, ion.temperature)
             if n_bad > 0
-                @warn "ActorFluxMatcher: flooring $n_bad unphysical Ti values ($(ion.label))" maxlog = 10
+                @warn "ActorFluxMatcher: flooring $n_bad unphysical Ti values ($(ion.name))" maxlog = 10
                 @. ion.temperature = ifelse(isfinite(ion.temperature) & (ion.temperature >= 1.0), ion.temperature, 1.0)
             end
         end
         if !ismissing(ion, :density_thermal)
             n_bad = count(x -> !isfinite(x) || x < 0.0, ion.density_thermal)
             if n_bad > 0
-                @warn "ActorFluxMatcher: flooring $n_bad negative ni values ($(ion.label))" maxlog = 10
+                @warn "ActorFluxMatcher: flooring $n_bad negative ni values ($(ion.name))" maxlog = 10
                 @. ion.density_thermal = ifelse(isfinite(ion.density_thermal) & (ion.density_thermal >= 0.0), ion.density_thermal, 0.0)
             end
         end
@@ -697,7 +697,7 @@ function _step(actor::ActorFluxMatcher{D,P}) where {D<:Real,P<:Real}
             title = profiles_title(cp1d, profiles_path)
             plot!(IMAS.goto(initial_cp1d, profiles_path[1:end-1]), profiles_path[end]; subplot=2 * ch, label="before", linestyle=:dash, color=:black)
             plot!(IMAS.goto(cp1d, profiles_path[1:end-1]), profiles_path[end]; subplot=2 * ch, label="after", title)
-            if profiles_path[end] != :momentum_tor
+            if profiles_path[end] != :momentum_phi
                 plot!(; subplot=2 * ch, ylim=[0, Inf])
             end
         end
@@ -1105,9 +1105,9 @@ function profiles_title(cp1d, profiles_path)
     elseif profiles_path[1] == :ion
         ion = cp1d.ion[profiles_path[2]]
         if profiles_path[end] == :rotation_frequency_tor
-            return "$(ion.label) rotation"
+            return "$(ion.name) rotation"
         end
-        return "$(ion.label) density"
+        return "$(ion.name) density"
     else
         error("$(profiles_path) is not a recognized core_profiles.profiles_1d path")
     end
@@ -1285,7 +1285,7 @@ function flux_match_targets(dd::IMAS.DD{D}, par::OverrideParameters{P,FUSEparame
 
     total_source = resize!(dd.core_sources.source, :total; wipe=false)
     total_source1d = resize!(total_source.profiles_1d; wipe=false)
-    IMAS.total_sources!(total_source1d, dd.core_sources, cp1d; time0=dd.global_time, fields=[:total_ion_power_inside, :power_inside, :particles_inside, :torque_tor_inside])
+    IMAS.total_sources!(total_source1d, dd.core_sources, cp1d; time0=dd.global_time, fields=[:total_ion_power_inside, :power_inside, :particles_inside, :torque_phi_inside])
     cs_gridpoints = [argmin_abs(total_source1d.grid.rho_tor_norm, rho_x) for rho_x in par.rho_transport]
 
     targets = D[]
@@ -1301,7 +1301,7 @@ function flux_match_targets(dd::IMAS.DD{D}, par::OverrideParameters{P,FUSEparame
     end
 
     if par.evolve_rotation == :flux_match
-        target = total_source1d.torque_tor_inside[cs_gridpoints] ./ total_source1d.grid.surface[cs_gridpoints]
+        target = total_source1d.torque_phi_inside[cs_gridpoints] ./ total_source1d.grid.surface[cs_gridpoints]
         append!(targets, target)
     end
 
@@ -1312,7 +1312,7 @@ function flux_match_targets(dd::IMAS.DD{D}, par::OverrideParameters{P,FUSEparame
             append!(targets, target)
         end
         for (k, ion) in enumerate(cp1d.ion)
-            if evolve_densities[Symbol(ion.label)] == :flux_match
+            if evolve_densities[Symbol(ion.name)] == :flux_match
                 target = total_source1d.ion[k].particles_inside[cs_gridpoints] ./ total_source1d.grid.surface[cs_gridpoints]
                 append!(targets, target)
             end
@@ -1351,8 +1351,8 @@ function flux_match_fluxes(dd::IMAS.DD{D}, par::OverrideParameters{P,FUSEparamet
     end
 
     if par.evolve_rotation == :flux_match
-        flux = total_flux1d.momentum_tor.flux
-        check_output_fluxes(flux, "momentum_tor")
+        flux = total_flux1d.momentum_phi.flux
+        check_output_fluxes(flux, "momentum_phi")
         append!(fluxes, flux)
     end
 
@@ -1364,7 +1364,7 @@ function flux_match_fluxes(dd::IMAS.DD{D}, par::OverrideParameters{P,FUSEparamet
             append!(fluxes, flux)
         end
         for (k, ion) in enumerate(cp1d.ion)
-            if evolve_densities[Symbol(ion.label)] == :flux_match
+            if evolve_densities[Symbol(ion.name)] == :flux_match
                 flux = total_flux1d.ion[k].particles.flux
                 check_output_fluxes(flux, "ion[$k].particles")
                 append!(fluxes, flux)
@@ -1712,7 +1712,7 @@ function pack_z_profiles(cp1d::IMAS.core_profiles__profiles_1d{D}, par::Override
             append!(z_profiles, f_rot)
         end
         push!(profiles_paths, rot_path)
-        push!(fluxes_paths, (:momentum_tor,))
+        push!(fluxes_paths, (:momentum_phi,))
     end
 
     evolve_densities = evolve_densities_dictionary(cp1d, par)
@@ -1725,7 +1725,7 @@ function pack_z_profiles(cp1d::IMAS.core_profiles__profiles_1d{D}, par::Override
             push!(fluxes_paths, (:electrons, :particles))
         end
         for (k, ion) in enumerate(cp1d.ion)
-            if evolve_densities[Symbol(ion.label)] == :flux_match
+            if evolve_densities[Symbol(ion.name)] == :flux_match
                 z_ni = IMAS.calc_z(cp1d.grid.rho_tor_norm, ion.density_thermal, :backward)[cp_gridpoints]
                 append!(z_profiles, z_ni)
                 push!(profiles_paths, (:ion, k, :density_thermal))
@@ -1802,7 +1802,7 @@ function unpack_z_profiles(
     counter = 0
 
     evolve_densities = evolve_densities_dictionary(cp1d, par)
-    if any(evolve_densities[Symbol(ion.label)] == :zeff for ion in cp1d.ion)
+    if any(evolve_densities[Symbol(ion.name)] == :zeff for ion in cp1d.ion)
         old_zeff = cp1d.zeff
     end
 
@@ -1857,14 +1857,14 @@ function unpack_z_profiles(
             z_ne = IMAS.calc_z(cp1d.grid.rho_tor_norm, cp1d.electrons.density_thermal, :backward)[cp_gridpoints]
         end
         for ion in cp1d.ion
-            if evolve_densities[Symbol(ion.label)] == :zeff
+            if evolve_densities[Symbol(ion.name)] == :zeff
                 IMAS.scale_ion_densities_to_target_zeff!(cp1d, old_zeff)
                 break
-            elseif evolve_densities[Symbol(ion.label)] == :flux_match
+            elseif evolve_densities[Symbol(ion.name)] == :flux_match
                 ion.density_thermal = IMAS.profile_from_z_transport(ion.density_thermal, cp1d.grid.rho_tor_norm, cp_rho_transport, z_profiles[counter+1:counter+N])
                 IMAS.unfreeze!(ion, :density)
                 counter += N
-            elseif evolve_densities[Symbol(ion.label)] == :match_ne_scale
+            elseif evolve_densities[Symbol(ion.name)] == :match_ne_scale
                 ion.density_thermal = IMAS.profile_from_z_transport(ion.density_thermal, cp1d.grid.rho_tor_norm, cp_rho_transport, z_ne)
                 IMAS.unfreeze!(ion, :density)
             end
@@ -2180,7 +2180,7 @@ function _step(replay_actor::ActorReplay, actor::ActorFluxMatcher, replay_dd::IM
 
         # Replay ion densities if set to :replay
         for (ion, replay_ion) in zip(cp1d.ion, replay_cp1d.ion)
-            ion_symbol = Symbol(ion.label)
+            ion_symbol = Symbol(ion.name)
             if haskey(evolve_densities, ion_symbol) && evolve_densities[ion_symbol] == :replay
                 if !ismissing(ion, :density)
                     ion.density = IMAS.blend_core_edge(replay_ion.density, ion.density, rho, rho_nml, rho_ped; method=:scale)

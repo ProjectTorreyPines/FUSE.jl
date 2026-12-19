@@ -10,7 +10,7 @@ using Test
         act.ActorSimpleNB.axis_regularization = rho_reg
         FUSE.ActorSimpleNB(dd, act)
         s = findfirst(:nbi, dd.core_sources.source).profiles_1d[]
-        totals = (s.electrons.power_inside[end], s.total_ion_power_inside[end], s.electrons.particles_inside[end], s.torque_tor_inside[end], s.current_parallel_inside[end])
+        totals = (s.electrons.power_inside[end], s.total_ion_power_inside[end], s.electrons.particles_inside[end], s.torque_phi_inside[end], s.current_parallel_inside[end])
         return totals, copy(s.electrons.energy), copy(s.j_parallel)
     end
     # second-order one-sided derivative at rho=0 (exactly zero for an even quadratic), normalized

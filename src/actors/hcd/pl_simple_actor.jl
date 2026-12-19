@@ -72,7 +72,7 @@ function _step(actor::ActorSimplePL)
         shape = IMAS.index_2_name(pll.shape)[pll.shape.type.index]
         size = pll.shape.size
 
-        density = pellet_density(pll.species[1].label)
+        density = pellet_density(pll.species[1].name)
         if shape == :spherical
             volume = (4.0 / 3.0) * π * size[1]^3
         elseif shape == :cylindrical
@@ -82,7 +82,7 @@ function _step(actor::ActorSimplePL)
         end
         # pellet_density is an atom density: a fully ionized atom of charge Z releases Z electrons
         atoms_rate = volume * density * frequency
-        electrons_particles = atoms_rate * pellet_charge(pll.species[1].label)
+        electrons_particles = atoms_rate * pellet_charge(pll.species[1].name)
 
         ion_electron_fraction_cp = zeros(length(rho_cp))
 
@@ -108,7 +108,7 @@ function _step(actor::ActorSimplePL)
         )
 
         # the pellet also fuels its ions: without this only n_e is sourced
-        pellet_ion_sources!(source.profiles_1d[], cp1d, pll.species[1].label)
+        pellet_ion_sources!(source.profiles_1d[], cp1d, pll.species[1].name)
     end
 
     return actor
@@ -124,7 +124,7 @@ a D or T pellet feeds the lumped `DT` ion when there is no separate `D` or `T` i
 Ions not present in `cp1d` are skipped.
 """
 function pellet_ion_sources!(cs1d::IMAS.core_sources__source___profiles_1d, cp1d::IMAS.core_profiles__profiles_1d, species::String)
-    has_ion(label) = any(ion -> ion.label == label, cp1d.ion)
+    has_ion(label) = any(ion -> ion.name == label, cp1d.ion)
     # (label in core_profiles, fraction of the pellet atoms)
     if species == "DT" && !has_ion("DT")
         targets = [("D", 0.5), ("T", 0.5)]
@@ -139,8 +139,8 @@ function pellet_ion_sources!(cs1d::IMAS.core_sources__source___profiles_1d, cp1d
     Z = pellet_charge(species)
     resize!(cs1d.ion, length(targets))
     for (cs1d_ion, (label, fraction)) in zip(cs1d.ion, targets)
-        ion = cp1d.ion[findfirst(ion -> ion.label == label, cp1d.ion)]
-        cs1d_ion.label = ion.label
+        ion = cp1d.ion[findfirst(ion -> ion.name == label, cp1d.ion)]
+        cs1d_ion.name = ion.name
         fill!(cs1d_ion.element, ion.element)
         cs1d_ion.particles = cs1d.electrons.particles .* (fraction / Z)
         cs1d_ion.particles_inside = cs1d.electrons.particles_inside .* (fraction / Z)

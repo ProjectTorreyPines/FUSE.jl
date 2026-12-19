@@ -462,15 +462,15 @@ function cost_direct_capital_ARIES(::Val{:balance_of_plant_equipment}, power_the
     if power_thermal <= 0.0
         return zero(T)
     else
-        if contains(lowercase(bop.power_plant.power_cycle_type), "rankine")
+        if contains(lowercase(bop.power_plant.power_cycle_type.name), "rankine")
             cost = 350.0 * (power_thermal / 2620.0)^0.7 # Turbine equipment
-        elseif contains(lowercase(bop.power_plant.power_cycle_type), "brayton")
+        elseif contains(lowercase(bop.power_plant.power_cycle_type.name), "brayton")
             cost = 360.0 * (power_thermal / 2000.0)^0.8
             if !isnan(@ddtime(bop.thermal_efficiency_plant))
                 cost *= @ddtime(bop.thermal_efficiency_plant) / 0.6
             end
         else
-            error("ARIES has no costing model for power cycle $power_cycle_type")
+            error("ARIES has no costing model for power cycle $(bop.power_plant.power_cycle_type.name)")
         end
         cost += 182.98 * (power_electric_generated / 1200.0)^0.5 # Electrical plant equipment
         cost += 87.52 * ((power_thermal - power_electric_generated) / 2300.0) # Heat rejection equipment

@@ -125,20 +125,20 @@ function _finalize(actor::ActorVerticalStability)
 
     # Stability margin
     if !isnan(actor.stability_margin)
-        mode = resize!(mhd.toroidal_mode, "perturbation_type.name" => "m_s", "n_tor" => 0)
+        mode = resize!(mhd.toroidal_mode, "perturbation_type.name" => "m_s", "n_phi" => 0)
         mode.perturbation_type.description = "Vertical stability margin > 0.15 for stability"
         mode.stability_metric = actor.stability_margin
     else
-        deleteat!(mhd.toroidal_mode, "perturbation_type.name" => "m_s", "n_tor" => 0)
+        deleteat!(mhd.toroidal_mode, "perturbation_type.name" => "m_s", "n_phi" => 0)
     end
 
     # Normalized growth rate
     if !isnan(actor.normalized_growth_rate)
-        mode = resize!(mhd.toroidal_mode, "perturbation_type.name" => "γτ", "n_tor" => 0)
+        mode = resize!(mhd.toroidal_mode, "perturbation_type.name" => "γτ", "n_phi" => 0)
         mode.perturbation_type.description = "Normalized vertical growth rate < 10 for stability"
         mode.stability_metric = actor.normalized_growth_rate
     else
-        deleteat!(mhd.toroidal_mode, "perturbation_type.name" => "γτ", "n_tor" => 0)
+        deleteat!(mhd.toroidal_mode, "perturbation_type.name" => "γτ", "n_phi" => 0)
     end
 
     # plot

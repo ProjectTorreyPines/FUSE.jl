@@ -10,7 +10,7 @@ function vertical_stability(dd::IMAS.DD, act::ParametersAllActors)
     # Vertical stability margin > 0.15 for stability
     model = resize!(dd.limits.model, "identifier.name" => "Vertical Stability margin")
     model.identifier.description = "Vertical stability margin > 0.15 for stability"
-    index = findfirst(mode -> mode.perturbation_type.name == "m_s" && mode.n_tor == 0, mhd.toroidal_mode)
+    index = findfirst(mode -> mode.perturbation_type.name == "m_s" && mode.n_phi == 0, mhd.toroidal_mode)
     if index !== nothing
         mode = mhd.toroidal_mode[index]
         model_value = mode.stability_metric
@@ -23,7 +23,7 @@ function vertical_stability(dd::IMAS.DD, act::ParametersAllActors)
     # Normalized vertical growth rate, < 10 for stability
     model = resize!(dd.limits.model, "identifier.name" => "Vertical Stability growth rate")
     model.identifier.description = "Normalized vertical growth rate < 10 for stability"
-    index = findfirst(mode -> mode.perturbation_type.name == "γτ" && mode.n_tor == 0, mhd.toroidal_mode)
+    index = findfirst(mode -> mode.perturbation_type.name == "γτ" && mode.n_phi == 0, mhd.toroidal_mode)
     if index !== nothing
         mode = mhd.toroidal_mode[index]
         model_value = mode.stability_metric
@@ -45,10 +45,10 @@ function beta_troyon_nn(dd::IMAS.DD, act::ParametersAllActors)
         model = resize!(dd.limits.model, "identifier.name" => "BetaTroyonNN n=$(n)")
         model.identifier.description = "βn < BetaTroyonNN n=$(n)"
 
-        beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_normal
+        beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_tor_norm
         model_value = beta_normal
 
-        index = findfirst(mode -> mode.perturbation_type.name == "Troyon no-wall" && mode.n_tor == n, mhd.toroidal_mode)
+        index = findfirst(mode -> mode.perturbation_type.name == "Troyon no-wall" && mode.n_phi == n, mhd.toroidal_mode)
         if index !== nothing
             target_value = mhd.toroidal_mode[index].stability_metric
             @ddtime(model.fraction = model_value / target_value)
@@ -73,7 +73,7 @@ function beta_troyon_1984(dd::IMAS.DD, act::ParametersAllActors)
     model = resize!(dd.limits.model, "identifier.name" => "Troyon 1984")
     model.identifier.description = "βn < 3.5"
 
-    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_normal
+    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_tor_norm
     model_value = beta_normal
     target_value = 3.5
 
@@ -94,7 +94,7 @@ function beta_troyon_1985(dd::IMAS.DD, act::ParametersAllActors)
     model = resize!(dd.limits.model, "identifier.name" => "Troyon 1985")
     model.identifier.description = "βn < 2.8"
 
-    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_normal
+    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_tor_norm
     model_value = beta_normal
     target_value = 2.8
 
@@ -115,7 +115,7 @@ function beta_tuda_1985(dd::IMAS.DD, act::ParametersAllActors)
     model = resize!(dd.limits.model, "identifier.name" => "Tuda 1985")
     model.identifier.description = "βn < 3.2"
 
-    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_normal
+    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_tor_norm
     model_value = beta_normal
     target_value = 3.2
 
@@ -136,7 +136,7 @@ function beta_bernard_1983(dd::IMAS.DD, act::ParametersAllActors)
     model = resize!(dd.limits.model, "identifier.name" => "Bernard 1983")
     model.identifier.description = "βn < 2.8"
 
-    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_normal
+    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_tor_norm
     model_value = beta_normal
     target_value = 2.8
 
@@ -157,7 +157,7 @@ function beta_betali_a(dd::IMAS.DD, act::ParametersAllActors)
     model = resize!(dd.limits.model, "identifier.name" => "BetaLi::Troyon")
     model.identifier.description = "βn / Li < 4.4"
 
-    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_normal
+    beta_normal = dd.equilibrium.time_slice[].global_quantities.beta_tor_norm
     plasma_inductance = dd.equilibrium.time_slice[].global_quantities.li_3
 
     model_value = beta_normal / plasma_inductance

@@ -103,7 +103,7 @@ end
         index = IMAS.name_2_index(dd.core_sources.source)[name]
         sources = [s.profiles_1d[] for s in dd.core_sources.source if s.identifier.index == index]
         n = length(sources[1].grid.rho_tor_norm)
-        fields = ((:electrons, :energy), (nothing, :total_ion_energy), (:electrons, :particles), (nothing, :j_parallel), (nothing, :momentum_tor))
+        fields = ((:electrons, :energy), (nothing, :total_ion_energy), (:electrons, :particles), (nothing, :j_parallel), (nothing, :momentum_phi))
         out = [zeros(T, n) for _ in fields]
         for s1d in sources, (k, (sub, field)) in enumerate(fields)
             ids = sub === nothing ? s1d : getproperty(s1d, sub)
@@ -169,7 +169,7 @@ end
     a.ActorCurrent.model = :QED
     a.ActorQED.Δt = 0.05
     run!(dd) = (FUSE.ActorCurrent(dd, a; ip_from=:core_profiles, vloop_from=:equilibrium); dd)
-    out(dd) = dd.core_profiles.profiles_1d[].j_tor
+    out(dd) = dd.core_profiles.profiles_1d[].j_phi
     @test ad_vs_fd(dd0, run!, out; h=1e-3) < 1e-3
 end
 
@@ -280,7 +280,7 @@ end
     a.ActorEquilibrium.model = :FRESCO
     a.ActorFRESCO.nR = a.ActorFRESCO.nZ = 33
     run!(dd) = (FUSE.ActorEquilibrium(dd, a; ip_from=:core_profiles); dd)
-    out(dd) = (g = dd.equilibrium.time_slice[].global_quantities; [g.beta_normal, g.beta_pol, g.magnetic_axis.r])
+    out(dd) = (g = dd.equilibrium.time_slice[].global_quantities; [g.beta_tor_norm, g.beta_pol, g.magnetic_axis.r])
     dd = seeded(dd0)
     run!(dd)
     y = out(dd)
@@ -298,7 +298,7 @@ end
     a.ActorTEQUILA.solver = :veq
     a.ActorTEQUILA.tolerance = 1e-10 # converged values keep the finite differences below their noise
     run!(dd) = (FUSE.ActorEquilibrium(dd, a; ip_from=:core_profiles); dd)
-    out(dd) = (g = dd.equilibrium.time_slice[].global_quantities; [g.beta_normal, g.beta_pol, g.magnetic_axis.r])
+    out(dd) = (g = dd.equilibrium.time_slice[].global_quantities; [g.beta_tor_norm, g.beta_pol, g.magnetic_axis.r])
     dd = seeded(dd0)
     run!(dd)
     y = out(dd)

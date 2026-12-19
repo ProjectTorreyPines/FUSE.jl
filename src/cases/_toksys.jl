@@ -102,7 +102,7 @@ function from_TokSys(dd::IMAS.DD, mat::Dict; what...)
 
         # ps flux_control
         dd.pulse_schedule.flux_control.time = eq_time
-        dd.pulse_schedule.flux_control.i_plasma.reference = -ip
+        dd.pulse_schedule.flux_control.ip.reference = -ip
 
         # ps position_control
         dd.pulse_schedule.position_control.time = eq_time
@@ -119,7 +119,7 @@ function from_TokSys(dd::IMAS.DD, mat::Dict; what...)
         resize!(dd.pulse_schedule.pf_active.supply, size(pf_voltages)[2])
         # TokSys plasma current was the wrong sign, so coils are all the wrong sign. Flip voltage and current
         for (k, voltage) in enumerate(eachcol(pf_voltages))
-            dd.pulse_schedule.pf_active.supply[k].identifier = "S$k"
+            dd.pulse_schedule.pf_active.supply[k].name = "S$k"
             dd.pulse_schedule.pf_active.supply[k].voltage.reference = -voltage
             dd.pulse_schedule.pf_active.supply[k].current.reference = -pf_currents[:, k]
         end

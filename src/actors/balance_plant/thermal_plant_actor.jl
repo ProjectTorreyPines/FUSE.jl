@@ -88,7 +88,7 @@ function _step(actor::ActorThermalPlant)
         @ddtime(bop.power_plant.total_heat_supplied = breeder_heat_load + divertor_heat_load + wall_heat_load)
         @ddtime(bop.power_plant.power_electric_generated = @ddtime(bop.power_plant.total_heat_supplied) * par.fixed_plant_efficiency)
     elseif par.model == :surrogate
-        BOP = BalanceOfPlantSurrogate.BOPsurrogate(Symbol(bop.power_plant.power_cycle_type))
+        BOP = BalanceOfPlantSurrogate.BOPsurrogate(Symbol(bop.power_plant.power_cycle_type.name))
         plant_efficiency = BOP(breeder_heat_load, divertor_heat_load, wall_heat_load)
         @ddtime(bop.thermal_efficiency_plant = plant_efficiency)
         @ddtime(bop.power_plant.total_heat_supplied = breeder_heat_load + divertor_heat_load + wall_heat_load)
