@@ -262,7 +262,7 @@ function preprocess_dd(filename::AbstractString)
         dd.summary.local.pedestal.zeff.value = vec(zeff_interp_result)
     end
     dd.pulse_schedule.tf.time = dd.summary.time
-    dd.pulse_schedule.tf.b_field_phi_vacuum_r.reference = dd.equilibrium.vacuum_toroidal_field.b0
+    dd.pulse_schedule.tf.b_field_tor_vacuum_r.reference = dd.equilibrium.vacuum_toroidal_field.b0
 
     return dd
 end
