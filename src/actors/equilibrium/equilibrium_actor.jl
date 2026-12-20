@@ -140,6 +140,22 @@ function _step(actor::ActorEquilibrium)
 end
 
 """
+    restore_equilibrium_slice!(dd::IMAS.dd, bkp::IMAS.equilibrium__time_slice)
+
+Replaces the content of the current equilibrium time slice with the snapshot `bkp`, keeping the time of the slice
+"""
+function restore_equilibrium_slice!(dd::IMAS.dd, bkp::IMAS.equilibrium__time_slice)
+    # look the slice up once: empty! also clears its time, and a second
+    # `time_slice[]` lookup would then have to find the slice without it
+    eqt = dd.equilibrium.time_slice[]
+    time0 = eqt.time
+    empty!(eqt) # empty! first: fill! merges and would leave partially-written fields behind
+    IMAS.fill!(eqt, bkp)
+    eqt.time = time0
+    return eqt
+end
+
+"""
     _finalize(actor::ActorEquilibrium)
 
 Calls the `finalize()` function of the selected equilibrium actor and populates flux surfaces information
@@ -165,7 +181,7 @@ function _finalize(actor::ActorEquilibrium)
     bkp === nothing || delete!(aux, :_eq_slice_backup)
     if hasfield(typeof(actor.eq_actor), :converged) && !actor.eq_actor.converged && bkp !== nothing
         @warn "ActorEquilibrium: $(par.model) did not converge — restored previous equilibrium slice" maxlog = 20
-        empty!(dd.equilibrium.time_slice[]); IMAS.fill!(dd.equilibrium.time_slice[], bkp)  # empty! first: fill! merges and would leave partially-written fields behind
+        restore_equilibrium_slice!(dd, bkp)
         return actor
     end
 
@@ -202,7 +218,7 @@ function _finalize(actor::ActorEquilibrium)
             # instead of killing the whole run
             if bkp !== nothing
                 @warn "ActorEquilibrium: flux_surfaces failed after $(par.model) solve — restored previous equilibrium slice" exception = e maxlog = 20
-                empty!(dd.equilibrium.time_slice[]); IMAS.fill!(dd.equilibrium.time_slice[], bkp)  # empty! first: fill! merges and would leave partially-written fields behind
+                restore_equilibrium_slice!(dd, bkp)
                 return actor
             end
             rethrow(e)
@@ -216,7 +232,7 @@ function _finalize(actor::ActorEquilibrium)
         if !isempty(bad)
             if bkp !== nothing
                 @warn "ActorEquilibrium: traced flux surfaces are degenerate after $(par.model) solve — restored previous equilibrium slice" n_bad = length(bad) maxlog = 20
-                empty!(dd.equilibrium.time_slice[]); IMAS.fill!(dd.equilibrium.time_slice[], bkp)  # empty! first: fill! merges and would leave partially-written fields behind
+                restore_equilibrium_slice!(dd, bkp)
                 return actor
             end
             error("ActorEquilibrium (model=$(par.model)): traced flux surfaces are degenerate " *
