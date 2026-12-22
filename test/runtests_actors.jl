@@ -581,7 +581,7 @@ end
     ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
     dd = IMAS.dd()
     FUSE.init(dd, ini, act)
-    act.ActorKN1DLiteFueling.mesh_size = 10 # coarse mesh: fast, not converged
+    # default velocity mesh (mesh_size = 20): at 10 the ITER atom density goes negative deep in the core
     act.ActorKN1DLiteFueling.incident_n0 = 1e16
     @test_throws r"reduce `grid_fctr`" FUSE.ActorKN1DLiteFueling(deepcopy(dd), act)
 

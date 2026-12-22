@@ -2,7 +2,7 @@
 #  KN1D_lite gas  #
 #= ============= =#
 @actor_parameters_struct ActorKN1DLiteFueling{T} begin
-    normalization::Switch{Symbol} = Switch{Symbol}([:incident_n0, :particle_balance], "-", "How the size of the source is set: `incident_n0` as given, or rescaled so the total ionization equals ∫nᵢdV/τp (as in ActorNeutralFueling)"; default=:incident_n0)
+    normalization::Switch{Symbol} = Switch{Symbol}([:incident_n0, :particle_balance], "-", "How the size of the source is set: `incident_n0` as given, or rescaled so the total ionization equals ∫n_H dV/τp (as in ActorNeutralFueling)"; default=:incident_n0)
     incident_n0::Entry{Float64} = Entry{Float64}("m^-3", "Density of the incident (inward-going) neutral population at the separatrix; sets the size of the source (initial guess with normalization=:particle_balance)"; default=1e15)
     τp_over_τe::Entry{Float64} = Entry{Float64}("-", "Particle confinement time as fraction of energy confinement time (normalization=:particle_balance)"; default=0.5)
     balance_rtol::Entry{Float64} = Entry{Float64}("-", "Relative tolerance on the particle-balance total (normalization=:particle_balance)"; default=1e-3)
@@ -44,8 +44,8 @@ Saarelma-Connor pedestal model. With `normalization = :incident_n0` the size of 
 `incident_n0`, left for the user to tune (e.g. to a measured separatrix
 neutral density). With `normalization = :particle_balance` the size is set as
 in `ActorNeutralFueling` (NEUCG): the total ionization equals
-`∫nᵢ dV / τp` with `τp = min(10 s, τp_over_τe * τe)`, where `nᵢ` is
-`cp1d.ion[1].density`. `incident_n0` is then only the first guess: it is
+`∫n_H dV / τp` with `τp = min(10 s, τp_over_τe * τe)`, where `n_H` is the
+thermal density summed over the hydrogenic ions. `incident_n0` is then only the first guess: it is
 rescaled and KN1D_lite re-solved until the total matches to `balance_rtol`
 (the source is nearly, but not exactly, linear in `incident_n0` because of
 atom-atom elastic collisions), and the small remaining mismatch is removed by
@@ -57,8 +57,10 @@ a final linear rescaling.
     machines (e.g. ITER, Ti ≳ 10 keV over most of the radius) KN1D's H-P
     elastic momentum-transfer frequency becomes very large where the
     neutral-ion drift is near zero, and KN1D rejects the default spatial mesh
-    ("x mesh spacing is too large"). Reduce `grid_fctr`: 0.05 runs the ITER
-    case with about 6× the mesh points, and correspondingly slower.
+    ("x mesh spacing is too large"). Reduce `grid_fctr`: with the default
+    `mesh_size = 20`, 0.05 runs the ITER case to the axis (about 9,000 mesh
+    points, ~40 s per solve; 0.02 changes the result by ~1e-5). Keep
+    `mesh_size = 20` there: at 10 the deep-core atom density goes negative.
 
 The radial coordinate is `x = rho_tor_norm * rho_tor[end]`, measured inward
 from the separatrix. The atom density and ionization source are mapped back
@@ -179,7 +181,7 @@ function _step(actor::ActorKN1DLiteFueling)
         nH, Sion = solve(n0)
         if par.normalization == :particle_balance
             τp = min(10.0, par.τp_over_τe * IMAS.force_float64(IMAS.tau_e_thermal(dd; include_radiation=true, include_time_derivative=false)))
-            target = IMAS.trapz(volume, Float64.(cp1d.ion[1].density)) / τp
+            target = IMAS.trapz(volume, ni) / τp  # same hydrogenic inventory as ActorNeutralFueling
             total = IMAS.trapz(volume, Sion)
             total > 0.0 || throw(ErrorException("KN1D_lite gave no ionization: cannot normalize to particle balance"))
             for _ in 1:5
