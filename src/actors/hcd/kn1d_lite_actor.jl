@@ -96,7 +96,7 @@ function kn1d_config_with_mesh_size(config_path::AbstractString, mesh_size::Inte
 end
 
 # Run KN1D_lite on the (reversed) core-profile grid and map nH and Sion back onto rho_tor_norm
-function kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, vxi_kn1d, n0::Real, par, config::AbstractString)
+function kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, ni_kn1d, vxi_kn1d, n0::Real, par, config::AbstractString)
     res = try
         KN1DJl.kn1d_lite(
             x_kn1d,
@@ -106,6 +106,7 @@ function kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, vxi_kn1d, n0::R
             ne_kn1d,
             vxi_kn1d,
             n0;
+            ni=ni_kn1d,
             boundary_temperature_eV=2 * par.neutral_energy_eV / 3,
             truncate=par.truncate,
             max_gen=par.max_gen,
@@ -155,13 +156,20 @@ function _step(actor::ActorKN1DLiteFueling)
     Ti_kn1d = reverse(Float64.(Ti))
     Te_kn1d = reverse(Float64.(Te))
     ne_kn1d = reverse(Float64.(ne))
+    ni = zeros(Float64, length(rho))
+    for ion in cp1d.ion
+        if IMAS.is_hydrogenic(ion) && !ismissing(ion, :density_thermal)
+            ni .+= ion.density_thermal
+        end
+    end
+    ni_kn1d = reverse(ni)
     vxi_kn1d = -reverse(vxi)
 
     volume = Float64.(cp1d.grid.volume)
     config = kn1d_config_with_mesh_size(par.config_path, par.mesh_size)
     n0 = par.incident_n0
     nH_cp, Sion_cp = try
-        solve(n0) = kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, vxi_kn1d, n0, par, config)
+        solve(n0) = kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, ni_kn1d, vxi_kn1d, n0, par, config)
         nH, Sion = solve(n0)
         if par.normalization == :particle_balance
             τp = min(10.0, par.τp_over_τe * IMAS.force_float64(IMAS.tau_e_thermal(dd; include_radiation=true, include_time_derivative=false)))
