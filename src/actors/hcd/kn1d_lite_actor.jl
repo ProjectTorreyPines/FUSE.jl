@@ -12,7 +12,8 @@
     truncate::Entry{Float64} = Entry{Float64}("-", "Charge-exchange generation truncation threshold"; default=1e-4)
     max_gen::Entry{Int} = Entry{Int}("-", "Maximum charge-exchange generations"; default=100)
     full_domain::Entry{Bool} = Entry{Bool}("-", "Make the KN1D mesh span the whole supplied x domain (separatrix to axis)"; default=true)
-    config_path::Entry{String} = Entry{String}("-", "KN1DJl JSON config to start from (empty: KN1DJl default); mesh_size overrides its kinetic_h mesh_size"; default="")
+    grid_fctr::Entry{Float64} = Entry{Float64}("-", "KN1D spatial mesh factor (kinetic_h grid_fctr; smaller = finer, slower). 0.3 is fine for DIII-D-sized devices; reduce it (e.g. 0.05 for ITER) for larger, hotter machines"; default=0.3)
+    config_path::Entry{String} = Entry{String}("-", "KN1DJl JSON config to start from (empty: KN1DJl default); mesh_size and grid_fctr override its kinetic_h values"; default="")
     debrief::Entry{Bool} = Entry{Bool}("-", "Print KN1D progress messages and input/source summaries"; default=false)
 end
 
@@ -50,12 +51,14 @@ rescaled and KN1D_lite re-solved until the total matches to `balance_rtol`
 atom-atom elastic collisions), and the small remaining mismatch is removed by
 a final linear rescaling.
 
-!!! warning
+!!! note
 
-    Intended for DIII-D-sized devices. On reactor-scale hot cores (e.g. ITER,
-    Ti ≳ 10 keV over most of the radius) KN1D's H-P elastic momentum-transfer
-    frequency becomes very large where the neutral-ion drift is near zero, the
-    spatial mesh cannot resolve it, and the actor stops with an error.
+    The default `grid_fctr = 0.3` suits DIII-D-sized devices. On larger, hotter
+    machines (e.g. ITER, Ti ≳ 10 keV over most of the radius) KN1D's H-P
+    elastic momentum-transfer frequency becomes very large where the
+    neutral-ion drift is near zero, and KN1D rejects the default spatial mesh
+    ("x mesh spacing is too large"). Reduce `grid_fctr`: 0.05 runs the ITER
+    case with about 6× the mesh points, and correspondingly slower.
 
 The radial coordinate is `x = rho_tor_norm * rho_tor[end]`, measured inward
 from the separatrix. The atom density and ionization source are mapped back
@@ -85,11 +88,13 @@ function kn1d_x_grid(eqt::IMAS.equilibrium__time_slice, cp1d::IMAS.core_profiles
     return x
 end
 
-# KN1DJl config with the requested atomic velocity mesh size, written to a temporary file
-function kn1d_config_with_mesh_size(config_path::AbstractString, mesh_size::Integer)
+# KN1DJl config with the requested atomic velocity mesh size (and, if given, spatial
+# mesh factor), written to a temporary file
+function kn1d_config_with_mesh_size(config_path::AbstractString, mesh_size::Integer; grid_fctr::Union{Nothing,Real}=nothing)
     base = isempty(config_path) ? KN1DJl.DEFAULT_CONFIG_PATH : config_path
     cfg = KN1DJl.get_json(base)
     cfg["kinetic_h"]["mesh_size"] = Int(mesh_size)
+    grid_fctr === nothing || (cfg["kinetic_h"]["grid_fctr"] = Float64(grid_fctr))
     path = tempname() * "_kn1d_config.json"
     open(io -> KN1DJl.JSON.print(io, cfg), path, "w")
     return path
@@ -116,9 +121,10 @@ function kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, ni_kn1d, vxi_kn
         )
     catch e
         if e isa ErrorException && occursin("x mesh spacing is too large", e.msg)
-            error("ActorKN1DLiteFueling: KN1D_lite could not resolve the spatial mesh (max Ti = $(round(maximum(Ti_kn1d) / 1e3; digits=1)) keV, " *
-                  "minor radius ≈ $(round(maximum(x_kn1d); digits=2)) m). This actor is intended for DIII-D-sized devices: on hot reactor-scale " *
-                  "cores KN1D's H-P elastic collision frequency is not resolvable. Use ActorNeutralFueling (neutral_model = :NEUCG) instead. ($(e.msg))")
+            error("ActorKN1DLiteFueling: KN1D_lite could not resolve the spatial mesh at grid_fctr = $(par.grid_fctr) " *
+                  "(max Ti = $(round(maximum(Ti_kn1d) / 1e3; digits=1)) keV, minor radius ≈ $(round(maximum(x_kn1d); digits=2)) m). " *
+                  "On larger, hotter machines KN1D's H-P elastic collision frequency needs a finer mesh: reduce `grid_fctr` " *
+                  "(e.g. 0.05 for ITER; slower), or use ActorNeutralFueling (neutral_model = :NEUCG). ($(e.msg))")
         end
         rethrow()
     end
@@ -166,7 +172,7 @@ function _step(actor::ActorKN1DLiteFueling)
     vxi_kn1d = -reverse(vxi)
 
     volume = Float64.(cp1d.grid.volume)
-    config = kn1d_config_with_mesh_size(par.config_path, par.mesh_size)
+    config = kn1d_config_with_mesh_size(par.config_path, par.mesh_size; grid_fctr=par.grid_fctr)
     n0 = par.incident_n0
     nH_cp, Sion_cp = try
         solve(n0) = kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, ni_kn1d, vxi_kn1d, n0, par, config)

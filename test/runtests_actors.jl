@@ -552,7 +552,7 @@ end
     ne = reverse(Float64.(cp1d.electrons.density))
     @test any(ni .< ne)
     par = act.ActorKN1DLiteFueling
-    config = FUSE.kn1d_config_with_mesh_size(par.config_path, par.mesh_size)
+    config = FUSE.kn1d_config_with_mesh_size(par.config_path, par.mesh_size; grid_fctr=par.grid_fctr)
     try
         result = FUSE.KN1DJl.kn1d_lite(
             x_kn1d, par.mu, reverse(Float64.(Ti)), reverse(Float64.(cp1d.electrons.temperature)), ne, vxi, par.incident_n0;
@@ -574,4 +574,22 @@ end
     act.ActorKN1DLiteFueling.normalization = :particle_balance
     FUSE.ActorKN1DLiteFueling(dd, act)
     @test gas_total(dd) ≈ gas_total(dd_neucg) rtol = 1e-6
+end
+
+@testset "ActorKN1DLiteFueling hot core" begin
+    # ITER-like hot core: the default spatial mesh (grid_fctr = 0.3) is rejected; a finer one runs
+    ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
+    dd = IMAS.dd()
+    FUSE.init(dd, ini, act)
+    act.ActorKN1DLiteFueling.mesh_size = 10 # coarse mesh: fast, not converged
+    act.ActorKN1DLiteFueling.incident_n0 = 1e16
+    @test_throws r"reduce `grid_fctr`" FUSE.ActorKN1DLiteFueling(deepcopy(dd), act)
+
+    act.ActorKN1DLiteFueling.grid_fctr = 0.05
+    FUSE.ActorKN1DLiteFueling(dd, act)
+    cp1d = dd.core_profiles.profiles_1d[]
+    S = [s for s in dd.core_sources.source if s.identifier.name == "gas"][end].profiles_1d[].electrons.particles
+    @test all(isfinite, S) && all(S .>= 0.0)
+    @test cp1d.grid.rho_tor_norm[argmax(S)] > 0.8 # neutrals are ionized near the edge
+    @test all(S .> 0.0) # source populated all the way to the axis
 end
