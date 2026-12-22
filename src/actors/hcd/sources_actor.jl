@@ -7,7 +7,7 @@
     lh_model::Switch{Symbol} = Switch{Symbol}([:LHsimple, :replay, :none], "-", "LH source actor to run"; default=:LHsimple)
     nb_model::Switch{Symbol} = Switch{Symbol}([:NBsimple, :RABBIT, :replay, :none], "-", "NB source actor to run"; default=:NBsimple)
     pellet_model::Switch{Symbol} = Switch{Symbol}([:PLsimple, :PAM, :replay, :none], "-", "Pellet source actor to run"; default=:PLsimple)
-    neutral_model::Switch{Symbol} = Switch{Symbol}([:NEUCG, :replay, :none], "-", "Neutral gas fueling actor to run"; default=:NEUCG)
+    neutral_model::Switch{Symbol} = Switch{Symbol}([:NEUCG, :KN1Dlite, :replay, :none], "-", "Neutral gas fueling actor to run"; default=:NEUCG)
     modify_electron_density::Entry{Bool} = Entry{Bool}( "-", "Modify electron density"; default=false)
     fast_density_knee::Entry{T} = Entry{T}("-", "Soft cap of the fast ion density: unchanged below this fraction of its limit, saturating above (1.0: hard clamp); used wherever actors call `IMAS.intrinsic_sources!`"; default=1.0,
         check=x -> @assert x >= 0.0 "must be: fast_density_knee >= 0.0")
@@ -22,7 +22,7 @@ mutable struct ActorSources{D,P} <: CompoundAbstractActor{D,P}
     lh_actor::Union{ActorSimpleLH{D,P},ActorReplay{D,P},ActorNoOperation{D,P}}
     nb_actor::Union{ActorSimpleNB{D,P},ActorRABBIT{D,P},ActorReplay{D,P},ActorNoOperation{D,P}}
     pellet_actor::Union{ActorSimplePL{D,P},ActorPAM{D,P},ActorReplay{D,P},ActorNoOperation{D,P}}
-    neutral_actor::Union{ActorNeutralFueling{D,P},ActorReplay{D,P},ActorNoOperation{D,P}}
+    neutral_actor::Union{ActorNeutralFueling{D,P},ActorKN1DLiteFueling{D,P},ActorReplay{D,P},ActorNoOperation{D,P}}
 end
 
 """
@@ -39,7 +39,7 @@ Managed subsystems:
 - **Lower Hybrid (LH)**: LHsimple or replay modes
 - **Neutral Beam Injection (NB)**: NBsimple, RABBIT, or replay modes
 - **Pellet fueling**: PLsimple, PAM, or replay modes
-- **Neutral gas fueling**: NEUCG model or replay modes
+- **Neutral gas fueling**: NEUCG, KN1Dlite (kinetic, KN1DJl), or replay modes
 
 Key features:
 - Model selection switches for each subsystem (simple physics, advanced codes, replay, or off)
@@ -126,6 +126,8 @@ function ActorSources(dd::IMAS.DD, par::FUSEparameters__ActorSources, act::Param
 
     if par.neutral_model == :NEUCG
         actor.neutral_actor = ActorNeutralFueling(dd, act.ActorNeutralFueling)
+    elseif par.neutral_model == :KN1Dlite
+        actor.neutral_actor = ActorKN1DLiteFueling(dd, act.ActorKN1DLiteFueling)
     elseif par.neutral_model == :replay
         actor.neutral_actor = ActorReplay(dd, act.ActorReplay, ActorNeutralFueling(dd, act.ActorNeutralFueling))
     end

@@ -522,3 +522,74 @@ end
     @test ratio[(:EPED, :MTM)] > ratio[(:EPED, :MHD)]
     @test ratio[(:WPED, :MTM)] > ratio[(:WPED, :MHD)]
 end
+
+@testset "ActorKN1DLiteFueling" begin
+    # intended for DIII-D-sized devices (see the actor docstring)
+    ini, act = FUSE.case_parameters(:D3D, :default)
+    dd = IMAS.dd()
+    FUSE.init(dd, ini, act)
+    act.ActorKN1DLiteFueling.mesh_size = 10 # coarse mesh: fast, not converged
+    act.ActorKN1DLiteFueling.incident_n0 = 1e16
+    act.ActorKN1DLiteFueling.neutral_energy_eV = 6.0
+    FUSE.ActorKN1DLiteFueling(dd, act)
+
+    cp1d = dd.core_profiles.profiles_1d[]
+    source = [s for s in dd.core_sources.source if s.identifier.name == "gas"][end].profiles_1d[]
+    S = source.electrons.particles
+    @test all(isfinite, S) && all(S .>= 0.0)
+    @test IMAS.trapz(cp1d.grid.volume, S) > 0.0
+    @test cp1d.grid.rho_tor_norm[argmax(S)] > 0.8 # neutrals are ionized near the edge
+    @test all(S .> 0.0) # source populated all the way to the axis
+    @test all(cp1d.neutral[1].density .>= 0.0)
+
+    # Compare against a direct solve with the DIII-D hydrogenic density and a half-Maxwellian boundary.
+    eqt = dd.equilibrium.time_slice[]
+    x = FUSE.kn1d_x_grid(eqt, cp1d)
+    x_kn1d = maximum(x) .- reverse(x)
+    Ti = !ismissing(cp1d, :t_i_average) ? cp1d.t_i_average : cp1d.ion[1].temperature
+    vxi = ismissing(cp1d.ion[1].velocity, :radial) ? zeros(length(x)) : -reverse(Float64.(cp1d.ion[1].velocity.radial))
+    ni = reverse(Float64.(cp1d.ion[1].density_thermal))
+    ne = reverse(Float64.(cp1d.electrons.density))
+    @test any(ni .< ne)
+    par = act.ActorKN1DLiteFueling
+    config = FUSE.kn1d_config_with_mesh_size(par.config_path, par.mesh_size; grid_fctr=par.grid_fctr)
+    try
+        result = FUSE.KN1DJl.kn1d_lite(
+            x_kn1d, par.mu, reverse(Float64.(Ti)), reverse(Float64.(cp1d.electrons.temperature)), ne, vxi, par.incident_n0;
+            ni=ni, boundary_temperature_eV=4.0, truncate=par.truncate, max_gen=par.max_gen,
+            full_domain=par.full_domain, config_path=config, debrief=par.debrief
+        )
+        @test count(>(0.0), result.fHBC) > 1
+        expected = reverse(max.(0.0, FUSE.KN1DJl.interp_1d(result.xH, result.Sion, x_kn1d; fill_value=0.0)))
+        @test S ≈ expected
+    finally
+        rm(config; force=true)
+    end
+
+    # particle-balance normalization gives the same total source as NEUCG (ActorNeutralFueling)
+    gas_total(dd) = (cp1d = dd.core_profiles.profiles_1d[];
+        IMAS.trapz(cp1d.grid.volume, [s for s in dd.core_sources.source if s.identifier.name == "gas"][end].profiles_1d[].electrons.particles))
+    dd_neucg = deepcopy(dd)
+    FUSE.ActorNeutralFueling(dd_neucg, act)
+    act.ActorKN1DLiteFueling.normalization = :particle_balance
+    FUSE.ActorKN1DLiteFueling(dd, act)
+    @test gas_total(dd) ≈ gas_total(dd_neucg) rtol = 1e-6
+end
+
+@testset "ActorKN1DLiteFueling hot core" begin
+    # ITER-like hot core: the default spatial mesh (grid_fctr = 0.3) is rejected; a finer one runs
+    ini, act = FUSE.case_parameters(:ITER; init_from=:scalars)
+    dd = IMAS.dd()
+    FUSE.init(dd, ini, act)
+    # default velocity mesh (mesh_size = 20): at 10 the ITER atom density goes negative deep in the core
+    act.ActorKN1DLiteFueling.incident_n0 = 1e16
+    @test_throws r"reduce `grid_fctr`" FUSE.ActorKN1DLiteFueling(deepcopy(dd), act)
+
+    act.ActorKN1DLiteFueling.grid_fctr = 0.05
+    FUSE.ActorKN1DLiteFueling(dd, act)
+    cp1d = dd.core_profiles.profiles_1d[]
+    S = [s for s in dd.core_sources.source if s.identifier.name == "gas"][end].profiles_1d[].electrons.particles
+    @test all(isfinite, S) && all(S .>= 0.0)
+    @test cp1d.grid.rho_tor_norm[argmax(S)] > 0.8 # neutrals are ionized near the edge
+    @test all(S .> 0.0) # source populated all the way to the axis
+end
