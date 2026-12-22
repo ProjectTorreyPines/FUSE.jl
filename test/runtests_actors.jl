@@ -530,6 +530,7 @@ end
     FUSE.init(dd, ini, act)
     act.ActorKN1DLiteFueling.mesh_size = 10 # coarse mesh: fast, not converged
     act.ActorKN1DLiteFueling.incident_n0 = 1e16
+    act.ActorKN1DLiteFueling.neutral_energy_eV = 6.0
     FUSE.ActorKN1DLiteFueling(dd, act)
 
     cp1d = dd.core_profiles.profiles_1d[]
@@ -540,6 +541,27 @@ end
     @test cp1d.grid.rho_tor_norm[argmax(S)] > 0.8 # neutrals are ionized near the edge
     @test all(S .> 0.0) # source populated all the way to the axis
     @test all(cp1d.neutral[1].density .>= 0.0)
+
+    # Compare the actor source with a direct half-Maxwellian solver boundary.
+    par = act.ActorKN1DLiteFueling
+    x = FUSE.kn1d_x_grid(dd.equilibrium.time_slice[], cp1d)
+    x_kn1d = maximum(x) .- reverse(x)
+    Ti = !ismissing(cp1d, :t_i_average) ? cp1d.t_i_average : cp1d.ion[1].temperature
+    vxi = ismissing(cp1d.ion[1].velocity, :radial) ? zeros(length(x)) : -reverse(Float64.(cp1d.ion[1].velocity.radial))
+    config = FUSE.kn1d_config_with_mesh_size(par.config_path, par.mesh_size)
+    try
+        res = FUSE.KN1DJl.kn1d_lite(
+            x_kn1d, par.mu, reverse(Float64.(Ti)), reverse(Float64.(cp1d.electrons.temperature)),
+            reverse(Float64.(cp1d.electrons.density)), vxi, par.incident_n0;
+            boundary_temperature_eV=4.0, truncate=par.truncate, max_gen=par.max_gen,
+            full_domain=par.full_domain, config_path=config, debrief=par.debrief
+        )
+        @test count(>(0.0), res.fHBC) > 1
+        expected = reverse(max.(0.0, FUSE.KN1DJl.interp_1d(res.xH, res.Sion, x_kn1d; fill_value=0.0)))
+        @test S ≈ expected
+    finally
+        rm(config; force=true)
+    end
 
     # particle-balance normalization gives the same total source as NEUCG (ActorNeutralFueling)
     gas_total(dd) = (cp1d = dd.core_profiles.profiles_1d[];

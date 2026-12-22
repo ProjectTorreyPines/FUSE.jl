@@ -6,7 +6,7 @@
     incident_n0::Entry{Float64} = Entry{Float64}("m^-3", "Density of the incident (inward-going) neutral population at the separatrix; sets the size of the source (initial guess with normalization=:particle_balance)"; default=1e15)
     τp_over_τe::Entry{Float64} = Entry{Float64}("-", "Particle confinement time as fraction of energy confinement time (normalization=:particle_balance)"; default=0.5)
     balance_rtol::Entry{Float64} = Entry{Float64}("-", "Relative tolerance on the particle-balance total (normalization=:particle_balance)"; default=1e-3)
-    neutral_energy_eV::Entry{Float64} = Entry{Float64}("eV", "Energy of the incident neutrals at the separatrix (3 eV ≈ Franck-Condon)"; default=3.0)
+    neutral_energy_eV::Entry{Float64} = Entry{Float64}("eV", "Mean kinetic energy of the incident half-Maxwellian neutrals at the separatrix (3 eV ≈ Franck-Condon); temperature = 2/3 of this energy"; default=3.0)
     mu::Entry{Int} = Entry{Int}("-", "Neutral isotope mass number: 1=H, 2=D"; default=2)
     mesh_size::Entry{Int} = Entry{Int}("-", "KN1D atomic velocity mesh size (kinetic_h mesh_size); 20 is converged to a few percent, 10 is not"; default=20)
     truncate::Entry{Float64} = Entry{Float64}("-", "Charge-exchange generation truncation threshold"; default=1e-4)
@@ -34,7 +34,8 @@ kinetic neutral solver from KN1DJl (a Julia port of LaBombard's KN1D).
 
 FUSE has no scrape-off-layer profiles, so the neutrals are launched at the
 separatrix: a half-Maxwellian of inward-going atoms with density
-`incident_n0` and energy `neutral_energy_eV`. KN1D_lite then follows them
+`incident_n0` and mean kinetic energy `neutral_energy_eV` (temperature
+`2 * neutral_energy_eV / 3`). KN1D_lite then follows them
 kinetically into the core (ionization, charge exchange and elastic
 collisions; no molecules) on the core-profile plasma. This is the same
 separatrix boundary condition used when KN1D_lite is coupled to the
@@ -105,7 +106,7 @@ function kn1d_lite_on_cp_grid(x_kn1d, Ti_kn1d, Te_kn1d, ne_kn1d, vxi_kn1d, n0::R
             ne_kn1d,
             vxi_kn1d,
             n0;
-            energies_eV=[par.neutral_energy_eV],
+            boundary_temperature_eV=2 * par.neutral_energy_eV / 3,
             truncate=par.truncate,
             max_gen=par.max_gen,
             full_domain=par.full_domain,
