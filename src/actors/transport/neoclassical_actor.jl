@@ -53,7 +53,7 @@ Runs the selected neoclassical transport model to evaluate collisional fluxes on
 
 For Chang-Hinton: Calculates ion heat transport using local parameters.
 For NEO: Creates InputNEO structures and runs the NEO code in parallel for each grid point.
-For Hirshman-Sigmar: Uses cached equilibrium geometry and evaluates the analytical model
+For Hirshman-Sigmar: Evaluates the equilibrium geometry and the analytical model
 with local plasma parameters, providing comprehensive neoclassical transport coefficients.
 """
 function _step(actor::ActorNeoclassical)
@@ -74,9 +74,8 @@ function _step(actor::ActorNeoclassical)
 
     elseif par.model == :hirshmansigmar
         gridpoint_cps = [argmin_abs(rho_cp, rho) for rho in par.rho_transport]
-        if ismissing(actor.equilibrium_geometry) || actor.equilibrium_geometry.time != eqt.time
-            actor.equilibrium_geometry = NeoclassicalTransport.get_equilibrium_geometry(eqt, cp1d)#, gridpoint_cps)
-        end
+        # recomputed at every step: the equilibrium can change at fixed time (e.g. in ActorStationaryPlasma), and this is cheap
+        actor.equilibrium_geometry = NeoclassicalTransport.get_equilibrium_geometry(eqt, cp1d)
         parameter_matrices = NeoclassicalTransport.get_plasma_profiles(eqt, cp1d)
         rho_s = GACODE.rho_s(cp1d, eqt)
         rmin = GACODE.r_min_core_profiles(eqt.profiles_1d, cp1d.grid.rho_tor_norm)
