@@ -176,15 +176,18 @@ function __finalize(actor::Union{ActorEPED,ActorAnalyticPedestal})
     impurity = [IMAS.avgZ(ion.element[1].z_n, old_t_i_ped) for ion in cp1d.ion if !IMAS.is_hydrogenic(ion)][1]
     zi = sum(impurity) / length(impurity)
     @assert actor.inputs.zeffped <= zi
-    nival = actor.inputs.neped * 1e19 * (actor.inputs.zeffped - 1) / (zi^2 - zi)
-    nval = actor.inputs.neped * 1e19 - zi * nival
-    nsum = actor.inputs.neped * 1e19 + nval + nival
+    # NOTE: the pedestal pressure is the pressure at the top of the pedestal (`position`): the temperatures
+    #       that give that pressure are evaluated with the densities of the profiles at that same location
+    ne_top = IMAS.interp1d(rho, cp1d.electrons.density_thermal).(position)
+    nival = ne_top * (actor.inputs.zeffped - 1) / (zi^2 - zi)
+    nval = ne_top - zi * nival
+    nsum = ne_top + nval + nival
     tped = (actor.pped * 1e6) / nsum / IMAS.mks.e
 
     Ti_over_Te = ti_te_ratio(cp1d, par.T_ratio_pedestal, par.rho_nml, par.rho_ped)
 
     p_ped = actor.pped * 1e6 * par.ped_factor
-    ne_ped = actor.inputs.neped * 1e19
+    ne_ped = ne_top
     ni_ped = nval + nival
     original_temperatures = save_temperatures(cp1d)
 
