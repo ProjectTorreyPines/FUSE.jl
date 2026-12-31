@@ -170,7 +170,7 @@ function __finalize(actor::Union{ActorEPED,ActorAnalyticPedestal})
     #       FUSE, IMAS and the Hmode_profiles functions use the full width as a function of rho_tor_norm.
     #       The two only differ by the psi_norm -> rho_tor_norm mapping of the pedestal top.
     position = IMAS.interp1d(cp1d.grid.psi_norm, rho).(1 - actor.wped * sqrt(par.ped_factor))
-    w_ped = (1.0 - position) .* par.ped_factor .^0.5
+    w_ped = 1.0 - position # `position` already includes the sqrt(ped_factor) scaling of the width
     old_t_i_ped = IMAS.interp1d(rho, cp1d.t_i_average).(position)
 
     impurity = [IMAS.avgZ(ion.element[1].z_n, old_t_i_ped) for ion in cp1d.ion if !IMAS.is_hydrogenic(ion)][1]
