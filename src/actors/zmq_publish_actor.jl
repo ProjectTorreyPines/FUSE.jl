@@ -77,8 +77,17 @@ function connect!(actor::ActorZMQPublish)
     ctx = ZMQ.Context()
     sock = ZMQ.Socket(ctx, ZMQ.PUB)
     sock.linger = 1000  # close waits up to 1 s, so the end-of-run message still goes out
-    endpoint = "tcp://$(gethostname()):$(_bind_random_port(sock))"
-    _registry_request(actor.par.registry_host, "REGISTER|$PUBLISH_NAME|$endpoint")
+    local endpoint
+    try
+        endpoint = "tcp://$(gethostname()):$(_bind_random_port(sock))"
+        _registry_request(actor.par.registry_host, "REGISTER|$PUBLISH_NAME|$endpoint")
+    catch
+        # no port, or no registry: free the socket before the error goes up
+        sock.linger = 0
+        ZMQ.close(sock)
+        ZMQ.close(ctx)
+        rethrow()
+    end
     @info "ActorZMQPublish: publishing on $endpoint, registered as $PUBLISH_NAME"
     actor.context = ctx
     actor.socket = sock
@@ -128,14 +137,23 @@ function disconnect!(actor::ActorZMQPublish)
     if actor.socket === nothing
         return actor
     end
-    ZMQ.send(actor.socket, UInt8[])
+    # this runs in ActorDynamicPlasma's finally: nothing here may throw over the run's own error
+    try
+        ZMQ.send(actor.socket, UInt8[])
+    catch e
+        @warn "ActorZMQPublish: could not send the end-of-run message" exception = e
+    end
     try
         _registry_request(actor.par.registry_host, "DEREGISTER|$PUBLISH_NAME")
     catch e
         @warn "ActorZMQPublish: could not deregister $PUBLISH_NAME" exception = e
     end
-    ZMQ.close(actor.socket)
-    ZMQ.close(actor.context)
+    try
+        ZMQ.close(actor.socket)
+        ZMQ.close(actor.context)
+    catch e
+        @warn "ActorZMQPublish: could not close the socket" exception = e
+    end
     actor.socket = nothing
     actor.context = nothing
     return actor

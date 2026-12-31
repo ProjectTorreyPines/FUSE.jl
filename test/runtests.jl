@@ -31,6 +31,7 @@ else
     include("runtests_pedestal_nn_live_inputs.jl")
     include("runtests_fit_time_average.jl")
     include("runtests_finn_relax.jl")
+    include("runtests_neucg.jl")
 
     include("runtests_cases.jl")
 
