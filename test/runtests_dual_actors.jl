@@ -150,10 +150,11 @@ end
     IMAS.pedestal_search_tolerance.brent[] = 1e-12
     IMAS.pedestal_search_tolerance.simplex[] = 1e-14
     try
-        for model in (:WPED, :EPED)
+        # :fingerprint with EPED solves for Ti_ped by bisection (derivatives from the implicit function theorem)
+        for (model, Ti_ped_model) in ((:WPED, :ratio), (:EPED, :ratio), (:WPED, :fingerprint), (:EPED, :fingerprint))
             a = deepcopy(act)
             a.ActorPedestal.model = model
-            run!(dd) = (FUSE.ActorPedestal(dd, a; ip_from=:core_profiles, βn_from=:core_profiles, ne_from=:core_profiles, zeff_from=:core_profiles, rho_nml=0.775, rho_ped=0.8); dd)
+            run!(dd) = (FUSE.ActorPedestal(dd, a; ip_from=:core_profiles, βn_from=:core_profiles, ne_from=:core_profiles, zeff_from=:core_profiles, rho_nml=0.775, rho_ped=0.8, Ti_ped_model); dd)
             # Te, Ti and ne are compared each on its own scale (see `ad_vs_fd`)
             @test ad_vs_fd(dd0, run!, profiles; blocks=3) < 5e-3
         end
