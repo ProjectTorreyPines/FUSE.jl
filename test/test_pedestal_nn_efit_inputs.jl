@@ -53,7 +53,7 @@ function synthetic_eqt!(eqt, c; n_boundary=180, ip=1.0e6, psi_offset=0.0)
     eqt.profiles_1d.psi = [an.psi_axis + psi_offset, psi_b + psi_offset]
     eqt.global_quantities.magnetic_axis.r = R0
     eqt.global_quantities.magnetic_axis.z = an.ya
-    eqt.global_quantities.psi_axis = an.psi_axis + psi_offset
+    eqt.global_quantities.psi_magnetic_axis = an.psi_axis + psi_offset
     eqt.global_quantities.psi_boundary = psi_b + psi_offset
     eqt.global_quantities.ip = ip
     # boundary: x = ±sqrt(psi_b − f(y)) between the two zeros of psi_b − f(y) around the axis

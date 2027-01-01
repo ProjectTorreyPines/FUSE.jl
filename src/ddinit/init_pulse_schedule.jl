@@ -20,7 +20,7 @@ function init_pulse_schedule!(dd::IMAS.DD, ini::ParametersAllInits, act::Paramet
         else
             time, data = get_time_dependent(ini.equilibrium, :ip)
             ps.flux_control.time = time
-            ps.flux_control.i_plasma.reference = data
+            ps.flux_control.ip.reference = data
         end
 
         # B0

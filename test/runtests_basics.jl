@@ -100,7 +100,7 @@ end
     dd = IMAS.dd()
     bop = dd.balance_of_plant
     bop.time = [0.0]
-    bop.power_plant.power_cycle_type = "rankine"
+    bop.power_plant.power_cycle_type.name = "rankine"
     bop.power_plant.total_heat_supplied = [2.5e9]
     bop.power_plant.power_electric_generated = [1.0e9]
     bop.power_electric_net = [8.0e8]
@@ -136,6 +136,31 @@ end
     z = [1.0, 1.0, -1.0, 0.5, 2.0, -2.0]
     areas = [1.0, 2.0, 3.0, 0.5, 4.0, 6.0]
     @test FUSE.equalize_symmetric_areas!(areas, r, z) == [1.0, 3.0, 3.0, 0.5, 6.0, 6.0]
+end
+
+@testset "save in Data Dictionary 3" begin
+    dd = IMAS.dd()
+    dd.global_time = 1.0
+    cp1d = resize!(dd.core_profiles.profiles_1d)
+    cp1d.grid.rho_tor_norm = [0.0, 0.5, 1.0]
+    cp1d.j_phi = [3.0, 2.0, 1.0]
+    resize!(cp1d.ion, 1)
+    cp1d.ion[1].name = "D"
+    dd.summary.pulse = 123
+    mktempdir() do folder
+        FUSE.save(joinpath(folder, "dd3"), dd, nothing, nothing; dd_version=3, timer=false)
+        raw = FUSE.JSON.parsefile(joinpath(folder, "dd3", "dd.json"))
+        cp3 = raw["core_profiles"]["profiles_1d"][1]
+        @test cp3["j_tor"] == [3.0, 2.0, 1.0]
+        @test cp3["ion"][1]["label"] == "D"
+        @test raw["dataset_description"]["data_entry"]["pulse"] == 123
+        # ... and loads back as Data Dictionary 4
+        dd1, _, _ = FUSE.load(joinpath(folder, "dd3"))
+        @test dd1.core_profiles.profiles_1d[1].j_phi == [3.0, 2.0, 1.0]
+        @test dd1.core_profiles.profiles_1d[1].ion[1].name == "D"
+        @test dd1.summary.pulse == 123
+        @test_throws AssertionError FUSE.save(joinpath(folder, "h5"), dd, nothing, nothing; dd_version=3, format=:hdf, timer=false)
+    end
 end
 
 @testset "Checkpoint" begin

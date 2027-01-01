@@ -161,7 +161,7 @@ function FUSEtoRABBITinput(dd::IMAS.DD, Δt_history::Float64)
         inp.qpsi = abs.(eqt.profiles_1d.q) # RABBIT assumes positive q 
         inp.fpol = eqt.profiles_1d.f
         inp.sibry = eqt.global_quantities.psi_boundary / 2pi
-        inp.simag = eqt.global_quantities.psi_axis / 2pi
+        inp.simag = eqt.global_quantities.psi_magnetic_axis / 2pi
         inp.signip = sign(eqt.global_quantities.ip)
         inp.rmaxis = eqt.global_quantities.magnetic_axis.r
         inp.zmaxis = eqt.global_quantities.magnetic_axis.z

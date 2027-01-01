@@ -125,3 +125,24 @@ end
         @test !isfile(joinpath(dir, "bad_time_slices.json"))
     end
 end
+
+@testset "restore_equilibrium_slice!" begin
+    # three slices that carry their own time, and an equilibrium.time that is one entry short:
+    # the current slice can only be found through its own time
+    dd = IMAS.dd()
+    eq = dd.equilibrium
+    for t in (0.1, 0.2, 0.3)
+        dd.global_time = t
+        eqt = resize!(eq.time_slice)
+        eqt.global_quantities.ip = t * 1e6
+    end
+    eq.time = [0.1, 0.2]
+    bkp = deepcopy(eq.time_slice[2])
+    eqt = eq.time_slice[]
+    eqt.global_quantities.beta_pol = 1.0 # a partially written solve
+    FUSE.restore_equilibrium_slice!(dd, bkp)
+    @test eq.time_slice[] === eqt
+    @test eqt.time == 0.3
+    @test eqt.global_quantities.ip == 0.2e6
+    @test ismissing(eqt.global_quantities, :beta_pol)
+end

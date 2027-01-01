@@ -338,6 +338,7 @@ end
         varinfo::Bool=false,
         freeze::Bool=false,
         format::Symbol=:json,
+        dd_version::Union{Integer,VersionNumber}=IMAS.dd_version,
         overwrite_files::Bool=true)
 
 Save FUSE (`dd`, `ini`, `act`) to `dd.json`/`h5`, `ini.json`, and `act.json` files and exception stacktrace to `error.txt`
@@ -345,6 +346,9 @@ Save FUSE (`dd`, `ini`, `act`) to `dd.json`/`h5`, `ini.json`, and `act.json` fil
 `timer` option allows saving of `FUSE.timer` info to `timer.txt` file
 
 `varinfo` option allows saving of detailed variables memory usage to `varinfo.txt` file
+
+`dd_version=3` writes `dd.json` in the IMAS Data Dictionary 3, for codes that have not moved to Data Dictionary 4 yet
+(`format=:json` only; data that Data Dictionary 3 cannot hold is dropped, see `IMAS.dd4_to_dd3`)
 
 If `dd`, `ini`, `act`, or `e` are `nothing` then the corresponding file is not created.
 """
@@ -358,9 +362,12 @@ function save(
     varinfo::Bool=false,
     freeze::Bool=false,
     format::Symbol=:json,
+    dd_version::Union{Integer,VersionNumber}=IMAS.dd_version,
     overwrite_files::Bool=true)
 
     @assert format ∈ (:hdf, :json) "format must be either `:hdf` or `:json`"
+    dd_major = dd_version isa Integer ? Int(dd_version) : Int(dd_version.major)
+    @assert format == :json || dd_major == IMAS.dd_version.major "`dd_version=$dd_version` needs `format=:json`"
 
     savedir = abspath(savedir)
     if !overwrite_files || !isdir(savedir)
@@ -404,7 +411,7 @@ function save(
         if format == :hdf
             IMAS.imas2hdf(dd, joinpath(savedir, "dd.h5"); freeze)
         elseif format == :json
-            IMAS.imas2json(dd, joinpath(savedir, "dd.json"); freeze)
+            IMAS.imas2json(dd, joinpath(savedir, "dd.json"); freeze, dd_version)
         end
     end
 

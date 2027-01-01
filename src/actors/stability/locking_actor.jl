@@ -385,7 +385,7 @@ function _locking_mode_entry(dd::IMAS.dd, par)
     mhd_ts = resize!(dd.mhd_linear.time_slice; wipe=false)
     mode = resize!(mhd_ts.toroidal_mode,
         "perturbation_type.name" => "Island locking m=$(par.m_pol)/n=$(par.n_tor)",
-        "n_tor" => par.n_tor)
+        "n_phi" => par.n_tor)
     mode.perturbation_type.description = "Tearing-mode locking hazard (ActorLocking, control_type=$(par.control_type))"
     mode.m_pol_dominant = Float64(par.m_pol)
     return mode
@@ -674,9 +674,9 @@ function set_ode_parameters!(dd::IMAS.dd, par, ode_params::ODEparams)
     # paper-reproduction run should not depend on core_sources being populated.
     torque_at_rat_surf = par.overwrite_params ? NaN : try
         src1d         = IMAS.total_sources(dd.core_sources, cp1d;
-                            time0=dd.global_time, fields=[:torque_tor_inside])
+                            time0=dd.global_time, fields=[:torque_phi_inside])
         rho_src       = src1d.grid.rho_tor_norm
-        torque_inside = src1d.torque_tor_inside
+        torque_inside = src1d.torque_phi_inside
         if isempty(rho_src) || all(iszero, torque_inside)
             error("empty")
         end
@@ -1084,7 +1084,7 @@ plot_sols(actor::ActorLocking) = ModeLocking.plot_sols(actor.results, actor.ode_
 
 function _shot_label(dd::IMAS.dd; overwrite::Bool=false, with_time::Bool=true)
     lbl = try
-        pulse = dd.dataset_description.data_entry.pulse
+        pulse = dd.summary.pulse
         time  = dd.global_time
         t_ms  = round(time * 1e3; digits=1)
         if pulse > 0
@@ -1190,7 +1190,7 @@ function save_locking_plots(actor::ActorLocking; dir::String, format::Symbol=:pn
 
     ow = par.overwrite_params ? "_OW" : ""
     shot_tag = try
-        pulse = dd.dataset_description.data_entry.pulse
+        pulse = dd.summary.pulse
         time  = dd.global_time
         t_ms  = round(Int, time * 1e3)
         (pulse > 0) ? "_$(pulse).$(t_ms)$(ow)" : "_default$(ow)"
@@ -1229,7 +1229,7 @@ function save_locking_plots(actor::ActorLocking; dir::String, format::Symbol=:pn
             for i in eachindex(actor.eval.C1)
                 t_snap = round(actor.eval.times[i] * 1e3; digits=1)
                 snap_shot_tag = try
-                    pulse = dd.dataset_description.data_entry.pulse
+                    pulse = dd.summary.pulse
                     ow_str = par.overwrite_params ? "_OW" : ""
                     (pulse > 0) ? "_$(pulse).$(t_snap)$(ow_str)" : "_default$(ow_str)"
                 catch

@@ -64,7 +64,7 @@ function _finalize(actor::ActorTroyonBetaNN)
     if eqt.boundary.triangularity >= 0.0
         mhd = resize!(dd.mhd_linear.time_slice; wipe=false)
         for MLP in actor.TD.MLPs
-            mode = resize!(mhd.toroidal_mode, "perturbation_type.name" => "Troyon no-wall", "n_tor" => MLP.n)
+            mode = resize!(mhd.toroidal_mode, "perturbation_type.name" => "Troyon no-wall", "n_phi" => MLP.n)
             mode.perturbation_type.description = "Troyon Beta NN (MLP) limit, no wall"
             mode.stability_metric = MLP.βₙ_limit
         end

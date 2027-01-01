@@ -107,7 +107,7 @@ function add_pf_passive_loop(pf_passive::IMAS.pf_passive, name::AbstractString, 
     loop.element[end].geometry.outline.z = z
     loop.element[end].geometry.geometry_type = IMAS.name_2_index(loop.element[end].geometry)[:outline]
     if !isempty(identifier)
-        loop.element[end].identifier = identifier
+        loop.element[end].name = identifier
     end
     loop.resistivity = resistivity
     return loop

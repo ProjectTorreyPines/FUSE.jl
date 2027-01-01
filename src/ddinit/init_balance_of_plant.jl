@@ -10,7 +10,7 @@ function init_balance_of_plant!(dd::IMAS.DD, ini::ParametersAllInits, act::Param
         init_from = ini.general.init_from
 
         if init_from == :ods
-            if !ismissing(dd1.balance_of_plant.power_plant, :power_cycle_type)
+            if !ismissing(dd1.balance_of_plant.power_plant.power_cycle_type, :name)
                 dd.balance_of_plant = deepcopy(dd1.balance_of_plant)
             else
                 init_from = :scalars
@@ -18,7 +18,9 @@ function init_balance_of_plant!(dd::IMAS.DD, ini::ParametersAllInits, act::Param
         end
 
         if init_from == :scalars
-            dd.balance_of_plant.power_plant.power_cycle_type = string(ini.bop.cycle_type)
+            power_cycle_type = dd.balance_of_plant.power_plant.power_cycle_type
+            power_cycle_type.index = IMAS.name_2_index(power_cycle_type)[ini.bop.cycle_type]
+            power_cycle_type.name = string(ini.bop.cycle_type)
         end
 
         return dd

@@ -241,7 +241,7 @@ function _finalize(actor::ActorFRESCO)
     eqt.global_quantities.magnetic_axis.r = canvas.Raxis
     eqt.global_quantities.magnetic_axis.z = canvas.Zaxis
     eqt.global_quantities.psi_boundary = canvas.Ψbnd
-    eqt.global_quantities.psi_axis = canvas.Ψaxis
+    eqt.global_quantities.psi_magnetic_axis = canvas.Ψaxis
 
     Npsi = length(eqt1d.psi)
     eqt1d.psi = range(canvas.Ψaxis, canvas.Ψbnd, Npsi)

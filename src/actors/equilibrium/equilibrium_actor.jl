@@ -140,6 +140,22 @@ function _step(actor::ActorEquilibrium)
 end
 
 """
+    restore_equilibrium_slice!(dd::IMAS.dd, bkp::IMAS.equilibrium__time_slice)
+
+Replaces the content of the current equilibrium time slice with the snapshot `bkp`, keeping the time of the slice
+"""
+function restore_equilibrium_slice!(dd::IMAS.dd, bkp::IMAS.equilibrium__time_slice)
+    # look the slice up once: empty! also clears its time, and a second
+    # `time_slice[]` lookup would then have to find the slice without it
+    eqt = dd.equilibrium.time_slice[]
+    time0 = eqt.time
+    empty!(eqt) # empty! first: fill! merges and would leave partially-written fields behind
+    IMAS.fill!(eqt, bkp)
+    eqt.time = time0
+    return eqt
+end
+
+"""
     _finalize(actor::ActorEquilibrium)
 
 Calls the `finalize()` function of the selected equilibrium actor and populates flux surfaces information
@@ -165,7 +181,7 @@ function _finalize(actor::ActorEquilibrium)
     bkp === nothing || delete!(aux, :_eq_slice_backup)
     if hasfield(typeof(actor.eq_actor), :converged) && !actor.eq_actor.converged && bkp !== nothing
         @warn "ActorEquilibrium: $(par.model) did not converge — restored previous equilibrium slice" maxlog = 20
-        empty!(dd.equilibrium.time_slice[]); IMAS.fill!(dd.equilibrium.time_slice[], bkp)  # empty! first: fill! merges and would leave partially-written fields behind
+        restore_equilibrium_slice!(dd, bkp)
         return actor
     end
 
@@ -202,7 +218,7 @@ function _finalize(actor::ActorEquilibrium)
             # instead of killing the whole run
             if bkp !== nothing
                 @warn "ActorEquilibrium: flux_surfaces failed after $(par.model) solve — restored previous equilibrium slice" exception = e maxlog = 20
-                empty!(dd.equilibrium.time_slice[]); IMAS.fill!(dd.equilibrium.time_slice[], bkp)  # empty! first: fill! merges and would leave partially-written fields behind
+                restore_equilibrium_slice!(dd, bkp)
                 return actor
             end
             rethrow(e)
@@ -216,7 +232,7 @@ function _finalize(actor::ActorEquilibrium)
         if !isempty(bad)
             if bkp !== nothing
                 @warn "ActorEquilibrium: traced flux surfaces are degenerate after $(par.model) solve — restored previous equilibrium slice" n_bad = length(bad) maxlog = 20
-                empty!(dd.equilibrium.time_slice[]); IMAS.fill!(dd.equilibrium.time_slice[], bkp)  # empty! first: fill! merges and would leave partially-written fields behind
+                restore_equilibrium_slice!(dd, bkp)
                 return actor
             end
             error("ActorEquilibrium (model=$(par.model)): traced flux surfaces are degenerate " *
@@ -281,7 +297,7 @@ function prepare(actor::ActorEquilibrium)
         psi0 = cp1d.grid.psi
         rho_tor_norm0 = cp1d.grid.rho_tor_norm
         rho_pol_norm_sqrt0 = vcat(-reverse(sqrt.(cp1d.grid.psi_norm[index])), sqrt.(cp1d.grid.psi_norm[index]))
-        j_tor0 = vcat(reverse(cp1d.j_tor[index]), cp1d.j_tor[index])
+        j_tor0 = vcat(reverse(cp1d.j_phi[index]), cp1d.j_phi[index])
         pressure0 = vcat(reverse(cp1d.pressure[index]), cp1d.pressure[index])
         j_itp = IMAS.interp1d(rho_pol_norm_sqrt0, j_tor0, :pchip)
         p_itp = IMAS.interp1d(rho_pol_norm_sqrt0, pressure0, :pchip)
@@ -292,7 +308,7 @@ function prepare(actor::ActorEquilibrium)
         psi0 = eqt1d.psi
         rho_tor_norm0 = eqt1d.rho_tor_norm
         rho_pol_norm_sqrt0 = IMAS.sqrt0.(eqt1d.psi_norm)
-        j_tor0 = eqt1d.j_tor
+        j_tor0 = eqt1d.j_phi
         pressure0 = eqt1d.pressure
         if !issorted(rho_pol_norm_sqrt0)
             idx = sortperm(rho_pol_norm_sqrt0)
@@ -384,7 +400,7 @@ function prepare(actor::ActorEquilibrium)
     eqt1d = dd.equilibrium.time_slice[].profiles_1d
     eqt1d.psi = psi0
     eqt1d.rho_tor_norm = rho_tor_norm0
-    eqt1d.j_tor = j_itp.(IMAS.sqrt0.(eqt1d.psi_norm))
+    eqt1d.j_phi = j_itp.(IMAS.sqrt0.(eqt1d.psi_norm))
     eqt1d.pressure = p_itp.(IMAS.sqrt0.(eqt1d.psi_norm))
 
     # calculate pressure and j_tor using geometry from previous iteration
@@ -394,7 +410,7 @@ function prepare(actor::ActorEquilibrium)
         psin0 = @. (psi0-psi0[1])/(psi0[end]-psi0[1])
 
         pressure = IMAS.interp1d(psin0, eqt1d.pressure).(psin)
-        j_tor = IMAS.interp1d(psin0, eqt1d.j_tor).(psin)
+        j_tor = IMAS.interp1d(psin0, eqt1d.j_phi).(psin)
         tmp = IMAS.calc_pprime_ffprim_f(psi, gm8, gm9, gm1, r0, b0; pressure, j_tor)
         eqt1d.dpressure_dpsi = IMAS.interp1d(psin, tmp.dpressure_dpsi).(psin0)
         eqt1d.f_df_dpsi = IMAS.interp1d(psin, tmp.f_df_dpsi).(psin0)

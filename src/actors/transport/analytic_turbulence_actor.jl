@@ -85,7 +85,7 @@ function _step(actor::ActorAnalyticTurbulence{D,P}) where {D<:Real,P<:Real}
         rho_cp = cp1d.grid.rho_tor_norm
         rho_eq = eqt1d.rho_tor_norm
 
-        bax = eqt.global_quantities.magnetic_axis.b_field_tor
+        bax = eqt.global_quantities.magnetic_axis.b_field_phi
         q_profile = IMAS.interp1d(rho_eq, eqt1d.q).(rho_cp)
         volume = IMAS.interp1d(rho_eq, eqt1d.volume).(rho_cp)
         dvoldrho = IMAS.interp1d(rho_eq, eqt1d.dvolume_drho_tor).(rho_cp)*eqt1d.rho_tor[end]

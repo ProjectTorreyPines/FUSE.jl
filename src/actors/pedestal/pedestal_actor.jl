@@ -821,8 +821,8 @@ function _pedestal_nn_common_actuators(dd::IMAS.DD; source::Symbol, time::Float6
             k = argmin(abs.(gq_times .- time))
             abs(gq_times[k] - time) <= period + 1e-9 || continue
             gq = src.global_quantities[k]
-            if !ismissing(gq, :torque_tor)
-                tinj += gq.torque_tor
+            if !ismissing(gq, :torque_phi)
+                tinj += gq.torque_phi
                 found_tinj = true
             end
         end

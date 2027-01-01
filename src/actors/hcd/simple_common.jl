@@ -55,7 +55,7 @@ function populate_wave1d_from_source1d!(wv1d::IMAS.waves__coherent_wave___profil
     # currents
     if !ismissing(cs1d, :j_parallel)
         wv1d.current_parallel_density = cs1d.j_parallel
-        wv1d.current_tor_inside = cs1d.current_parallel_inside
+        wv1d.current_phi_inside = cs1d.current_parallel_inside
     end
 
     # electrons
@@ -71,7 +71,7 @@ function populate_wave1d_from_source1d!(wv1d::IMAS.waves__coherent_wave___profil
     # ions
     resize!(wv1d.ion, length(cs1d.ion))
     for (wv1dion, cs1dion) in zip(wv1d.ion, cs1d.ion)
-        wv1dion.label = cs1dion.label
+        wv1dion.name = cs1dion.name
         resize!(wv1dion.element, 1)
         wv1dion.element[1].a = cs1dion.element[1].a
         wv1dion.element[1].z_n = cs1dion.element[1].z_n

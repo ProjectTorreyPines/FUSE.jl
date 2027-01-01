@@ -111,7 +111,7 @@ function _finalize(actor::ActorCurrent)
 
     # freeze cp1d j_ohmic and j_tor after j_total update
     cp1d = dd.core_profiles.profiles_1d[]
-    for field in (:j_ohmic, :j_tor)
+    for field in (:j_ohmic, :j_phi)
         IMAS.refreeze!(cp1d, field)
     end
 

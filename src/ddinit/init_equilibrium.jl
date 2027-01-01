@@ -33,7 +33,7 @@ function init_equilibrium!(dd::IMAS.DD, ini::ParametersAllInits, act::Parameters
                 # take p and j from input equilibrium ods
                 cp1d.grid.rho_tor_norm = eqt.profiles_1d.rho_tor_norm
                 cp1d.grid.psi = eqt.profiles_1d.psi
-                cp1d.j_tor = eqt.profiles_1d.j_tor
+                cp1d.j_phi = eqt.profiles_1d.j_phi
                 cp1d.pressure = eqt.profiles_1d.pressure
             else
                 # guess pressure and j_tor from input current and peak pressure
@@ -41,7 +41,7 @@ function init_equilibrium!(dd::IMAS.DD, ini::ParametersAllInits, act::Parameters
                 psin = rhon .^ 2
                 cp1d.grid.rho_tor_norm = rhon
                 cp1d.grid.psi = psin
-                cp1d.j_tor = ini.equilibrium.ip .* (1.0 .- psin) ./ @ddtime(dd.pulse_schedule.position_control.geometric_axis.r.reference)
+                cp1d.j_phi = ini.equilibrium.ip .* (1.0 .- psin) ./ @ddtime(dd.pulse_schedule.position_control.geometric_axis.r.reference)
 
                 # estimate ini.equilibrium.pressure_core
                 if ismissing(ini.equilibrium, :pressure_core)

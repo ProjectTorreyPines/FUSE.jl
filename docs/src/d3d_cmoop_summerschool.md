@@ -674,7 +674,7 @@ IMAS.ObjectiveFunction(:max_prad, "MW",
 
 # maximize normalized beta (performance)
 IMAS.ObjectiveFunction(:max_βn, "-",
-    dd -> dd.equilibrium.time_slice[].global_quantities.beta_normal,
+    dd -> dd.equilibrium.time_slice[].global_quantities.beta_tor_norm,
     Inf)
 
 # maximize the non-inductive current fraction (steady-state operation)
@@ -1339,7 +1339,7 @@ dd = d3d_stationary_workflow(ini, act);
 
 
 ```julia
-βn_you = dd.equilibrium.time_slice[].global_quantities.beta_normal
+βn_you = dd.equilibrium.time_slice[].global_quantities.beta_tor_norm
 prad_you = -IMAS.radiation_losses(dd.core_sources) / 1E6
 
 troyon_you = maximum([IMAS.@ddtime(model.fraction) for model in dd.limits.model if startswith(model.identifier.name, "BetaTroyonNN")]; init=0.0)

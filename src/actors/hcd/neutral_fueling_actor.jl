@@ -74,7 +74,7 @@ function _step(actor::ActorNeutralFueling)
     cs1d = source.profiles_1d[]
     resize!(cs1d.ion, length(hydrogenic_ion_list))
     for (cs1d_ion, ion, fraction) in zip(cs1d.ion, hydrogenic_ion_list, fractions)
-        cs1d_ion.label = ion.label
+        cs1d_ion.name = ion.name
         fill!(cs1d_ion.element, ion.element)
         cs1d_ion.particles = cs1d.electrons.particles .* fraction
         cs1d_ion.particles_inside = cs1d.electrons.particles_inside .* fraction

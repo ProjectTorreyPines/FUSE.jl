@@ -62,7 +62,7 @@ end
 Runs CHEASE fixed-boundary equilibrium solver with the following inputs extracted from IMAS:
 - R-Z boundary coordinates from `equilibrium.time_slice[].boundary.outline`
 - Pressure profile from `equilibrium.time_slice[].profiles_1d.pressure`
-- Toroidal current density from `equilibrium.time_slice[].profiles_1d.j_tor`
+- Toroidal current density from `equilibrium.time_slice[].profiles_1d.j_phi`
 - Plasma current and magnetic field parameters from global quantities
 
 Performs boundary smoothing and resampling for numerical stability. Executes CHEASE calculation
@@ -94,7 +94,7 @@ function _step(actor::ActorCHEASE)
 
     # pressure and j_tor
     psin = eqt1d.psi_norm
-    j_tor = [sign(j) == sign(Ip) ? j : 0.0 for j in eqt1d.j_tor]
+    j_tor = [sign(j) == sign(Ip) ? j : 0.0 for j in eqt1d.j_phi]
     pressure = eqt1d.pressure
     rho_pol = sqrt.(psin)
     pressure_sep = pressure[end]

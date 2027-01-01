@@ -94,7 +94,7 @@ function _step(actor::ActorThermalSystemModels)
 
     bop = dd.balance_of_plant
 
-    power_cycle_type = Symbol(bop.power_plant.power_cycle_type)
+    power_cycle_type = Symbol(bop.power_plant.power_cycle_type.name)
 
     breeder_heat_load = @ddtime(bop.power_plant.heat_load.breeder)
     divertor_heat_load = @ddtime(bop.power_plant.heat_load.divertor)
@@ -422,7 +422,7 @@ function _step(actor::ActorThermalSystemModels)
 
         else
             error(
-                "ActorThermalSystemModels model `:$(power_cycle_type)` is not recognized. Set `dd.balance_of_plant.power_plant.power_cycle_type` to one of [\"rankine\", \"brayton\", \"fixed_cycle_efficiency\"]"
+                "ActorThermalSystemModels model `:$(power_cycle_type)` is not recognized. Set `dd.balance_of_plant.power_plant.power_cycle_type.name` to one of [\"rankine\", \"brayton\", \"fixed_cycle_efficiency\"]"
             )
         end
         actor.x = [getval(a, actor) for a in actor.optpar]

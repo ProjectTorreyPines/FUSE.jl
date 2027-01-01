@@ -171,8 +171,8 @@ function init_pf_active!(
                 resize!(pf_active.coil, k)
                 resize!(pf_active.coil[k].element, 1)
                 coil = pf_active.coil[k]
-                coil.identifier = "optim"
-                coil.name = "OH $kk"
+                coil.name = "optim"
+                coil.description = "OH $kk"
                 coil.element[1].geometry.rectangle.r = r_oh
                 coil.element[1].geometry.rectangle.z = z_oh
                 coil.element[1].geometry.rectangle.width = w_oh
@@ -264,8 +264,8 @@ function init_pf_active!(
                 resize!(pf_active.coil, k)
                 resize!(pf_active.coil[k].element, 1)
                 coil = pf_active.coil[k]
-                coil.identifier = "optim"
-                coil.name = "PF $kk"
+                coil.name = "optim"
+                coil.description = "PF $kk"
                 coil.element[1].geometry.rectangle.r = r
                 coil.element[1].geometry.rectangle.z = z
                 coil.element[1].geometry.rectangle.width = coil_size

@@ -209,7 +209,7 @@ function _step(actor::ActorTEQUILA)
         rho = eqt1d.rho_tor_norm
     end
     # don't allow current to change sign
-    jt = D[sign(j) == sign(Ip_target) ? j : D(0.0) for j in eqt1d.j_tor]
+    jt = D[sign(j) == sign(Ip_target) ? j : D(0.0) for j in eqt1d.j_phi]
     P = (_tequila_fe(rho, eqt1d.pressure), par.fixed_grid)
     Jt = (_tequila_fe(rho, jt), par.fixed_grid)
     Pbnd = eqt1d.pressure[end]
@@ -316,7 +316,7 @@ function _step(actor::ActorTEQUILA)
             plot(eqt.boundary.outline.r, eqt.boundary.outline.z; marker=:circle, aspect_ratio=:equal)
             display(plot!(IMAS.MXH(actor.shot.surfaces[:, end])))
             display(plot(rho, eqt1d.pressure; marker=:circle, xlabel="ρ", title="Pressure [Pa]"))
-            display(plot(rho, eqt1d.j_tor; marker=:circle, xlabel="ρ", title="Jtor [A]"))
+            display(plot(rho, eqt1d.j_phi; marker=:circle, xlabel="ρ", title="Jtor [A]"))
         end
         rethrow(e)
     end

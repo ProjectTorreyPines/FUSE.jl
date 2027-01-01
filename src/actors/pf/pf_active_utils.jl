@@ -34,8 +34,8 @@ function encircling_coils(bnd_r::AbstractVector{T1}, bnd_z::AbstractVector{T1}, 
     coils = IMAS.pf_active__coil{T1}[]
     for (kk, (r, z)) in enumerate(zip(z_ohcoils .* 0.0 .+ r_ohcoils, z_ohcoils))
         coil = IMAS.pf_active__coil{T1}()
-        coil.identifier = "optim"
-        coil.name = "OH $kk"
+        coil.name = "optim"
+        coil.description = "OH $kk"
         resize!(coil.element, 1)
         coil.element[1].turns_with_sign = 1.0
         pf_geo = coil.element[1].geometry
@@ -52,8 +52,8 @@ function encircling_coils(bnd_r::AbstractVector{T1}, bnd_z::AbstractVector{T1}, 
     # PF coils
     for (kk, (r, z)) in enumerate(zip(r_coils, z_coils))
         coil = IMAS.pf_active__coil{T1}()
-        coil.identifier = "optim"
-        coil.name = "PF $kk"
+        coil.name = "optim"
+        coil.description = "PF $kk"
         resize!(coil.element, 1)
         coil.element[1].turns_with_sign = 1.0
         pf_geo = coil.element[1].geometry
@@ -418,7 +418,7 @@ function DataFrames.DataFrame(coils::IMAS.IDSvector{<:IMAS.pf_active__coil{T}}) 
         func = [IMAS.index_2_name(coil.function)[f.index] for f in coil.function]
         turns = sum(getproperty(element, :turns_with_sign, 1.0) for element in coil.element)
         resistance = getproperty(coil, :resistance, NaN)
-        push!(df, [coil.name, func, length(coil.element), sum(turns), resistance])
+        push!(df, [IMAS.description_or_name(coil), func, length(coil.element), sum(turns), resistance])
     end
 
     return df
@@ -433,7 +433,7 @@ function DataFrames.DataFrame(supplies::IMAS.IDSvector{<:IMAS.pf_active__supply}
     )
 
     for supply in supplies
-        push!(df, [supply.name, (supply.voltage_limit_min, supply.voltage_limit_max), (supply.current_limit_min, supply.current_limit_max)])
+        push!(df, [IMAS.description_or_name(supply), (supply.voltage_limit_min, supply.voltage_limit_max), (supply.current_limit_min, supply.current_limit_max)])
     end
 
     return df

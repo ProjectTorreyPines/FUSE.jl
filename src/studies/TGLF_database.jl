@@ -390,7 +390,7 @@ function create_data_frame_row(dd::IMAS.DD, exp_values::AbstractArray)
     IMAS.interp1d(rho_cp, gyro_bohms[1]).(rho_transport)
 
     return (
-      shot            = dd.dataset_description.data_entry.pulse,
+      shot            = dd.summary.pulse,
       time            = round(Int, dd.summary.time[1] * 1000),
       ne0             = cp1d.electrons.density_thermal[1],
       Te0             = cp1d.electrons.temperature[1],
@@ -419,7 +419,7 @@ function create_data_frame_row(dd::IMAS.DD, exp_values::AbstractArray)
       particle_neoc   = dd.core_transport.model[2].profiles_1d[].electrons.particles.flux,
 
       momentum_target = qp,
-      momentum_TGLF   = ct1d_tglf.momentum_tor.flux,
+      momentum_TGLF   = ct1d_tglf.momentum_phi.flux,
 
       Q_GB            = IMAS.interp1d(rho_cp, gyro_bohms[1]).(rho_transport),
       particle_GB     = IMAS.interp1d(rho_cp, gyro_bohms[2]).(rho_transport),
@@ -438,7 +438,7 @@ end
 function create_finn_data_frame_row(dd::IMAS.DD, exp_values::AbstractArray)
     cp1d = dd.core_profiles.profiles_1d[]
     return (
-      shot    = dd.dataset_description.data_entry.pulse,
+      shot    = dd.summary.pulse,
       time    = round(Int, dd.summary.time[1] * 1000),
       ne0     = cp1d.electrons.density_thermal[1],
       Te0     = cp1d.electrons.temperature[1],

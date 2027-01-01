@@ -392,8 +392,8 @@ function _finalize(actor::ActorMars)
     τA0 = R0 * sqrt(IMAS.mks.μ_0 * ρ_mass[1]) / B0              # on-axis Alfvén time [s]
 
     mhd = resize!(ml.time_slice; wipe=false)
-    mode = resize!(mhd.toroidal_mode, "n_tor" => out.n_tor)
-    mode.n_tor = out.n_tor
+    mode = resize!(mhd.toroidal_mode, "n_phi" => out.n_tor)
+    mode.n_phi = out.n_tor
     mode.growthrate = out.growthrate / τA0             # [1/s]
     mode.frequency = out.frequency / τA0 / (2π)        # [Hz] (MARS gives angular frequency ω·τ_A)
     mode.perturbation_type.name = "MHD"
@@ -1011,7 +1011,7 @@ function write_EXPEQ_file(dd::IMAS.DD, par)
     minor_radius = time_slice.boundary.minor_radius
     z_axis = time_slice.global_quantities.magnetic_axis.z
     Bt_center = time_slice.global_quantities.vacuum_toroidal_field.b0
-    Bt_axis = time_slice.global_quantities.magnetic_axis.b_field_tor
+    Bt_axis = time_slice.global_quantities.magnetic_axis.b_field_phi
     r_center = time_slice.global_quantities.vacuum_toroidal_field.r0
     r0 = dd.equilibrium.vacuum_toroidal_field.r0
     Ip = time_slice.global_quantities.ip
@@ -1050,7 +1050,7 @@ function write_EXPEQ_file(dd::IMAS.DD, par)
         GS_RHS = FFpr / B0
     elseif par.GS_rhs == :Jtor
         NSTTP = 2
-        Jtor = abs.(eqt1d.j_tor)
+        Jtor = abs.(eqt1d.j_phi)
         GS_RHS = Jtor / (B0 / R0 * IMAS.mks.μ_0)
     elseif par.GS_rhs == :Jpar
         NSTTP = 3
@@ -1113,7 +1113,7 @@ function write_EXPEQ_file(dd::IMAS.DD, par)
             r_lim, z_lim = offset_boundary(rb_new, zb_new, offset)
         elseif par.wall_type == :limiter
             @info "Using wall data .Json for CHEASE equilibrium generation."
-            machine = dd.dataset_description.data_entry.machine
+            machine = dd.summary.machine
             limiter = get_limiter_data(machine)
             r_lim, z_lim = limiter.r, limiter.z  
         end
