@@ -41,7 +41,7 @@ mutable struct ActorEPED{D,P} <: SingleAbstractActor{D,P}
     par::OverrideParameters{P,FUSEparameters__ActorEPED{P}}
     epedmod::EPEDNN.EPEDmodel
     inputs::EPEDNN.InputEPED
-    wped::Union{Missing,Real} # pedestal width using EPED definition (1/2 width as fraction of psi_norm)
+    wped::Union{Missing,Real} # pedestal width using EPED definition (full width as fraction of psi_norm)
     pped::Union{Missing,Real} # pedestal height using EPED units (MPa)
     σ_frac::Float64 # uncertainty of the pedestal height, as a fraction of the height itself
     ti_split::Union{Nothing,NamedTuple} # pedestal Te/Ti split (see `Ti_ped_model`)
@@ -166,10 +166,10 @@ function __finalize(actor::Union{ActorEPED,ActorAnalyticPedestal})
     cp1d = dd.core_profiles.profiles_1d[]
     rho = cp1d.grid.rho_tor_norm
 
-    # NOTE: Standard EPED uses 1/2 width as fraction of psi_norm
-    #       Instead FUSE, IMAS and the Hmode_profiles functions use the full width as a function of rho_tor_norm.
-    from_ped_to_full_width = 2.0
-    position = IMAS.interp1d(cp1d.grid.psi_norm, rho).(1 - actor.wped * from_ped_to_full_width * sqrt(par.ped_factor))
+    # NOTE: the EPED width is the full width of the pedestal as a fraction of psi_norm (pedestal top at psi_norm = 1 - wped)
+    #       FUSE, IMAS and the Hmode_profiles functions use the full width as a function of rho_tor_norm.
+    #       The two only differ by the psi_norm -> rho_tor_norm mapping of the pedestal top.
+    position = IMAS.interp1d(cp1d.grid.psi_norm, rho).(1 - actor.wped * sqrt(par.ped_factor))
     w_ped = 1.0 - position # `position` already includes the sqrt(ped_factor) scaling of the width
     old_t_i_ped = IMAS.interp1d(rho, cp1d.t_i_average).(position)
 
@@ -280,7 +280,7 @@ end
         warn_nn_train_bounds::Bool,
         nn_model::Symbol=:variable_nesep_ratio)
 
-Runs EPED-NN from dd and returns the pedestal height `pped` [MPa], its width `wped` (1/2 width as a
+Runs EPED-NN from dd and returns the pedestal height `pped` [MPa], its width `wped` (full width as a
 fraction of psi_norm) and the uncertainty `σ_frac` of the height (as a fraction of the height)
 """
 function run_EPED(

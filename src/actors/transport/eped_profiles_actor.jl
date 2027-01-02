@@ -84,6 +84,8 @@ function _step(actor::ActorEPEDprofiles)
     wped = sol.wped
 
     rho_ped = IMAS.interp1d(cp1d.grid.psi_norm, cp1d.grid.rho_tor_norm).(1 - wped)
+    # EPED full width as fraction of psi_norm -> full width as fraction of rho_tor_norm (as used by Hmode_profiles)
+    wped_rho = 1 - rho_ped
 
     ne_ped = IMAS.get_from(dd, Val(:ne_ped), :pulse_schedule, rho_ped)
     zeff_ped = IMAS.get_from(dd, Val(:zeff_ped), :pulse_schedule, rho_ped)
@@ -100,7 +102,7 @@ function _step(actor::ActorEPEDprofiles)
     # * existing Te0 & Te_shaping
     Te = cp1d.electrons.temperature
     Te_ped = 2.0 * tped / (1.0 + par.T_ratio_pedestal)
-    tval = IMAS.Hmode_profiles(Te[end], Te_ped, Te[1], length(cp1d.grid.rho_tor_norm), par.Te_shaping, par.Te_shaping, wped)
+    tval = IMAS.Hmode_profiles(Te[end], Te_ped, Te[1], length(cp1d.grid.rho_tor_norm), par.Te_shaping, par.Te_shaping, wped_rho)
     cp1d.electrons.temperature = tval
     if any(tval .< 0)
         error("Te profile is negative for T0=$(Te[1]) [eV] and Tped=$(Te_ped) [eV]")
@@ -116,7 +118,7 @@ function _step(actor::ActorEPEDprofiles)
         length(cp1d.grid.rho_tor_norm),
         par.Te_shaping,
         par.Te_shaping,
-        wped)
+        wped_rho)
     if any(tval_ions .< 0)
         error("Ti profile is negative for T0=$(Te[1]*par.T_ratio_core) [eV] and Tped=$(Te_ped*par.T_ratio_pedestal) [eV]")
     end
